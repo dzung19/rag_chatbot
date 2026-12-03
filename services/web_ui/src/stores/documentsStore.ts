@@ -66,7 +66,16 @@ export const useDocumentsStore = create<DocumentsState>()((set, get) => ({
   },
 
   handleDocumentStatusUpdate: (payload: DocumentStatusEventPayload) => {
-    const { document_id, filename, status, chunks_count, error } = payload;
+    const {
+      document_id,
+      filename,
+      status,
+      stage,
+      chunks_processed,
+      total_chunks,
+      chunks_count,
+      error,
+    } = payload;
 
     // 1. Update existing document in table state
     set((state) => {
@@ -77,8 +86,18 @@ export const useDocumentsStore = create<DocumentsState>()((set, get) => ({
             d.document_id === document_id
               ? {
                   ...d,
-                  status: (status === "completed" ? "completed" : status === "failed" ? "failed" : d.status) as DocumentInfo["status"],
-                  chunk_count: typeof chunks_count === "number" ? chunks_count : d.chunk_count,
+                  status: (status === "completed" ||
+                  status === "failed" ||
+                  status === "processing" ||
+                  status === "pending"
+                    ? status
+                    : d.status) as DocumentInfo["status"],
+                  chunk_count:
+                    typeof chunks_count === "number" && chunks_count > 0
+                      ? chunks_count
+                      : typeof total_chunks === "number" && total_chunks > 0
+                        ? total_chunks
+                        : d.chunk_count,
                   error_message: error || d.error_message,
                 }
               : d
@@ -88,7 +107,29 @@ export const useDocumentsStore = create<DocumentsState>()((set, get) => ({
       return state;
     });
 
-    // 2. Update progress queue items
+    // 2. Compute percentage progress for upload progress queue items
+    let computedProgress: number | null = null;
+    if (status === "completed") {
+      computedProgress = 100;
+    } else if (status === "pending" || stage === "queued") {
+      computedProgress = 15;
+    } else if (status === "processing") {
+      if (stage === "parsing") {
+        computedProgress = 35;
+      } else if (
+        typeof chunks_processed === "number" &&
+        typeof total_chunks === "number" &&
+        total_chunks > 0
+      ) {
+        computedProgress = Math.min(
+          99,
+          40 + Math.round((chunks_processed / total_chunks) * 60)
+        );
+      } else {
+        computedProgress = 45;
+      }
+    }
+
     set((state) => ({
       uploads: state.uploads.map((u) => {
         if (u.filename === filename) {
@@ -97,6 +138,16 @@ export const useDocumentsStore = create<DocumentsState>()((set, get) => ({
           }
           if (status === "failed") {
             return { ...u, status: "failed", error: error || "Processing failed" };
+          }
+          if (status === "cancelled") {
+            return { ...u, status: "failed", error: "Cancelled" };
+          }
+          if (computedProgress !== null) {
+            return {
+              ...u,
+              status: "uploading",
+              progress: Math.max(u.progress, computedProgress),
+            };
           }
         }
         return u;
@@ -191,7 +242,7 @@ export const useDocumentsStore = create<DocumentsState>()((set, get) => ({
       // Set uploading
       set((state) => ({
         uploads: state.uploads.map((u) =>
-          u.id === item.id ? { ...u, status: "uploading", progress: 60 } : u
+          u.id === item.id ? { ...u, status: "uploading", progress: 10 } : u
         ),
       }));
 

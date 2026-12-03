@@ -24,8 +24,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from shared.config import Settings, get_settings
 from shared.logging_config import RequestLoggingMiddleware, setup_logging
-from shared.models import ChatRequest, ChatResponse, ServiceHealth, SourceDocument
+from shared.models import ChatRequest, ChatResponse, IngestionStatusEnum, ServiceHealth, SourceDocument
 from shared.security import SecurityHeadersMiddleware
+from shared.sqlite_db import get_sqlite_connection
+from shared.state_store import get_state_store
 
 from retriever import Retriever
 from prompt_builder import build_rag_messages, build_rag_prompt
@@ -180,6 +182,94 @@ async def _clean_stream_tokens(
 
 
 # ---------------------------------------------------------------------------
+# Document Readiness Gate (Anti-Race-Condition for Async RabbitMQ Ingestion)
+# ---------------------------------------------------------------------------
+
+
+def _check_documents_readiness_sync(document_ids: list[str], mode: str) -> tuple[str, str | None]:
+    """Check whether selected documents are ready for the requested execution mode."""
+    store = get_state_store()
+    all_ready = True
+
+    for doc_id in document_ids:
+        doc = store.get_document(doc_id)
+        task = store.get_task_status(doc_id)
+
+        if task and task.status == IngestionStatusEnum.FAILED:
+            fname = doc.filename if doc else doc_id
+            err = task.error_message or "Lỗi không xác định"
+            return "failed", f"Xử lý tài liệu '{fname}' thất bại: {err}"
+
+        if mode == "business-compare":
+            has_full = store.has_full_document(doc_id)
+            if not has_full:
+                try:
+                    conn = get_sqlite_connection()
+                    try:
+                        cur = conn.execute(
+                            "SELECT 1 FROM full_documents WHERE document_id = ?",
+                            (doc_id,),
+                        )
+                        has_full = cur.fetchone() is not None
+                    finally:
+                        conn.close()
+                except Exception:
+                    has_full = False
+            if not has_full:
+                all_ready = False
+        else:
+            if not task or task.status != IngestionStatusEnum.COMPLETED:
+                all_ready = False
+
+    return ("ready", None) if all_ready else ("waiting", None)
+
+
+async def _wait_for_selected_documents(
+    selected_document_ids: list[str],
+    mode: str = "rag",
+    timeout_seconds: float | None = None,
+    poll_interval: float = 0.5,
+) -> tuple[bool, str | None]:
+    """Wait until selected documents become ready for querying or comparing.
+
+    - In `business-compare` mode: unblocks as soon as `full_documents` exists for all IDs
+      (i.e. worker finished OCR/parse, `text_ready=True`) without waiting for embeddings.
+    - In standard `rag` mode: waits until all IDs reach `completed` status.
+    """
+    if not selected_document_ids:
+        return True, None
+
+    settings = get_settings()
+    max_wait = float(
+        timeout_seconds if timeout_seconds is not None else settings.doc_ready_wait_timeout
+    )
+    deadline = time.monotonic() + max_wait
+
+    while True:
+        try:
+            state, err_msg = await asyncio.to_thread(
+                _check_documents_readiness_sync,
+                selected_document_ids,
+                mode,
+            )
+        except Exception as exc:
+            logger.debug("Document readiness poll notice: %s", exc)
+            state, err_msg = "waiting", None
+
+        if state == "ready":
+            return True, None
+        if state == "failed":
+            return False, err_msg
+
+        if time.monotonic() >= deadline:
+            return (
+                False,
+                f"Hết thời gian chờ ({int(max_wait)}s) xử lý tài liệu đính kèm. Vui lòng thử lại sau.",
+            )
+        await asyncio.sleep(poll_interval)
+
+
+# ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
 
@@ -211,6 +301,22 @@ async def query_sync(
                 top_k = main_skill.top_k_override
             if main_skill.temperature_override is not None:
                 temperature = main_skill.temperature_override
+
+        # 0.5 Wait for asynchronously queued documents if selected
+        if request.selected_document_ids:
+            wait_mode = "business-compare" if request.skill_id == "business-compare" else "rag"
+            ready, wait_err = await _wait_for_selected_documents(
+                request.selected_document_ids,
+                mode=wait_mode,
+            )
+            if not ready:
+                return ChatResponse(
+                    answer=wait_err or "Tài liệu đính kèm chưa sẵn sàng.",
+                    sources=[],
+                    query=request.query,
+                    model=settings.ollama_model,
+                    processing_time_ms=round((time.perf_counter() - start_time) * 1000, 1),
+                )
 
         # 1. Retrieve relevant context (bypassing vector search if business-compare)
         retriever = _get_retriever()
@@ -374,6 +480,20 @@ async def query_stream(request: ChatRequest):
                     top_k = main_skill.top_k_override
                 if main_skill.temperature_override is not None:
                     temperature = main_skill.temperature_override
+
+            # 0.5 Wait for asynchronously queued documents if selected
+            if request.selected_document_ids:
+                wait_mode = "business-compare" if request.skill_id == "business-compare" else "rag"
+                ready, wait_err = await _wait_for_selected_documents(
+                    request.selected_document_ids,
+                    mode=wait_mode,
+                )
+                if not ready:
+                    err_text = wait_err or "Tài liệu đính kèm chưa sẵn sàng."
+                    yield {"event": "sources", "data": json.dumps([])}
+                    yield {"event": "token", "data": json.dumps(err_text, ensure_ascii=False)}
+                    yield {"event": "done", "data": ""}
+                    return
 
             # 1. Retrieve context (bypassing vector search if business-compare)
             retriever = _get_retriever()
