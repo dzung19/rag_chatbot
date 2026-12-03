@@ -103,6 +103,12 @@ class Settings(BaseSettings):
     embed_batch_size: int = Field(default=64, ge=8, le=256)
     database_url: str | None = Field(default=None, description="PostgreSQL database URL for persistent ingestion state")
 
+    # --- RabbitMQ & Async Ingestion ---
+    rabbitmq_url: str = Field(default="amqp://rag_mq:rag_mq_password@rabbitmq:5672/")
+    ingest_worker_prefetch: int = Field(default=1, ge=1, le=16)
+    ingest_max_retries: int = Field(default=3, ge=0, le=10)
+    doc_ready_wait_timeout: int = Field(default=180, ge=10, le=900)
+
     # --- Downstream Service URLs ---
     ingestion_service_url: str = Field(default="http://localhost:8001")
     rag_engine_service_url: str = Field(default="http://rag-engine:8002")
