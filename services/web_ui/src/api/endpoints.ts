@@ -17,7 +17,9 @@ export async function fetchDocuments(): Promise<DocumentsResponse> {
   return getJSON<DocumentsResponse>("/documents");
 }
 
-export async function uploadDocumentFile(file: File): Promise<{ message?: string; document_id?: string }> {
+export async function uploadDocumentFile(
+  file: File
+): Promise<{ message?: string; document_id?: string; filename?: string; status?: string }> {
   return uploadFile("/documents/upload", file);
 }
 
