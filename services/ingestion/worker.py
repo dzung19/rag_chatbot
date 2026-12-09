@@ -117,6 +117,8 @@ class IngestionWorker:
         self._consumer_tag: Optional[str] = None
         self._startup_task: Optional[asyncio.Task] = None
         self._stopping = False
+        self._parse_sem = asyncio.Semaphore(2)
+        self._embed_sem = asyncio.Semaphore(1)
 
     def _get_store(self) -> StateStore:
         if self._store is None:
@@ -172,14 +174,15 @@ class IngestionWorker:
         while not self._stopping:
             try:
                 self._connection = await get_rabbitmq_connection(self.rabbitmq_url)
+                effective_prefetch = max(2, self.prefetch_count)
                 self._channel, self._consumer_tag = await consume_ingest_jobs(
                     self.handle_job,
                     connection=self._connection,
-                    prefetch_count=self.prefetch_count,
+                    prefetch_count=effective_prefetch,
                 )
                 logger.info(
-                    "IngestionWorker connected to RabbitMQ and consuming ingest.jobs (prefetch=%d)",
-                    self.prefetch_count,
+                    "IngestionWorker connected to RabbitMQ and consuming ingest.jobs (prefetch=%d, embed_concurrency=1)",
+                    effective_prefetch,
                 )
                 return
             except asyncio.CancelledError:
@@ -302,85 +305,102 @@ class IngestionWorker:
             IngestionStatusEnum.PROCESSING.value,
         )
 
-        # Step 2: Emit parsing event, parse + OCR + chunk, persist full_documents & document_chunks
-        await self._emit_event(
-            document_id=job.document_id,
-            filename=job.filename,
-            status="processing",
-            stage="parsing",
-            text_ready=False,
-        )
+        # Step 2: Parse + OCR + chunk (or reuse persisted chunks on retry)
+        chunks: list[dict] = []
+        reused_parsed = False
+        if job.retry_count > 0:
+            has_full = await asyncio.to_thread(store.has_full_document, job.document_id)
+            if has_full:
+                chunks = await asyncio.to_thread(store.get_document_chunks, job.document_id)
+                if chunks:
+                    reused_parsed = True
+                    logger.info(
+                        "Retry job=%s doc=%s reusing %d persisted chunks (skipping OCR/parse).",
+                        job.job_id,
+                        job.document_id,
+                        len(chunks),
+                    )
 
-        if job.file_type == DocumentType.XLSX:
-            from excel_parser import parse_and_chunk_excel
-
-            text_pages, chunks = await asyncio.to_thread(
-                parse_and_chunk_excel,
-                file_path=str(file_path),
-                source_filename=job.filename,
-                chunk_chars=settings.excel_chunk_chars,
-                max_rows_per_sheet=settings.excel_max_rows_per_sheet,
-                max_cols=settings.excel_max_cols,
-                full_index_rows=settings.excel_full_index_rows,
-                max_chunks_per_file=settings.excel_max_chunks_per_file,
-                table_gap_rows=settings.excel_table_gap_rows,
-                sparse_threshold=settings.excel_sparse_threshold,
+        if not reused_parsed:
+            await self._emit_event(
+                document_id=job.document_id,
+                filename=job.filename,
+                status="processing",
+                stage="parsing",
+                text_ready=False,
             )
-        else:
-            def _parse_and_chunk_sync() -> tuple[list[str], list[dict]]:
-                pages = list(parse_document(str(file_path), job.file_type.value))
-                if not pages:
-                    raise PermanentIngestionError("No text extracted from document.")
-                parsed_chunks = chunk_document_pages(
-                    pages=pages,
-                    chunk_size=settings.chunk_size,
-                    chunk_overlap=settings.chunk_overlap,
-                    source_filename=job.filename,
-                )
-                return pages, parsed_chunks
 
-            text_pages, chunks = await asyncio.to_thread(_parse_and_chunk_sync)
+            async with self._parse_sem:
+                if job.file_type == DocumentType.XLSX:
+                    from excel_parser import parse_and_chunk_excel
 
-        full_text = "\n\n".join(p.strip() for p in text_pages if p and p.strip())
-        if not full_text:
-            raise PermanentIngestionError("Extracted document text is empty.")
+                    text_pages, chunks = await asyncio.to_thread(
+                        parse_and_chunk_excel,
+                        file_path=str(file_path),
+                        source_filename=job.filename,
+                        chunk_chars=settings.excel_chunk_chars,
+                        max_rows_per_sheet=settings.excel_max_rows_per_sheet,
+                        max_cols=settings.excel_max_cols,
+                        full_index_rows=settings.excel_full_index_rows,
+                        max_chunks_per_file=settings.excel_max_chunks_per_file,
+                        table_gap_rows=settings.excel_table_gap_rows,
+                        sparse_threshold=settings.excel_sparse_threshold,
+                    )
+                else:
+                    def _parse_and_chunk_sync() -> tuple[list[str], list[dict]]:
+                        pages = list(parse_document(str(file_path), job.file_type.value))
+                        if not pages:
+                            raise PermanentIngestionError("No text extracted from document.")
+                        parsed_chunks = chunk_document_pages(
+                            pages=pages,
+                            chunk_size=settings.chunk_size,
+                            chunk_overlap=settings.chunk_overlap,
+                            source_filename=job.filename,
+                        )
+                        return pages, parsed_chunks
 
-        await self._ensure_not_cancelled(job.document_id)
+                    text_pages, chunks = await asyncio.to_thread(_parse_and_chunk_sync)
 
-        actual_size = file_path.stat().st_size if file_path.exists() else job.file_size_bytes
+            full_text = "\n\n".join(p.strip() for p in text_pages if p and p.strip())
+            if not full_text:
+                raise PermanentIngestionError("Extracted document text is empty.")
 
-        await asyncio.to_thread(
-            store.save_full_document,
-            document_id=job.document_id,
-            filename=job.filename,
-            full_text=full_text,
-            page_count=len(text_pages),
-            file_size_bytes=actual_size,
-            file_type=job.file_type.value,
-        )
-        await asyncio.to_thread(
-            store.save_document_chunks,
-            document_id=job.document_id,
-            filename=job.filename,
-            chunks=chunks,
-            embedding_model=settings.ollama_embed_model,
-        )
-        await asyncio.to_thread(
-            save_document_full_and_chunks,
-            document_id=job.document_id,
-            filename=job.filename,
-            full_text=full_text,
-            page_count=len(text_pages),
-            file_size_bytes=actual_size,
-            file_type=job.file_type.value,
-            chunks=chunks,
-        )
-        await asyncio.to_thread(
-            store.update_progress,
-            job.document_id,
-            chunks_processed=0,
-            total_chunks=len(chunks),
-        )
+            await self._ensure_not_cancelled(job.document_id)
+
+            actual_size = file_path.stat().st_size if file_path.exists() else job.file_size_bytes
+
+            await asyncio.to_thread(
+                store.save_full_document,
+                document_id=job.document_id,
+                filename=job.filename,
+                full_text=full_text,
+                page_count=len(text_pages),
+                file_size_bytes=actual_size,
+                file_type=job.file_type.value,
+            )
+            await asyncio.to_thread(
+                store.save_document_chunks,
+                document_id=job.document_id,
+                filename=job.filename,
+                chunks=chunks,
+                embedding_model=settings.ollama_embed_model,
+            )
+            await asyncio.to_thread(
+                save_document_full_and_chunks,
+                document_id=job.document_id,
+                filename=job.filename,
+                full_text=full_text,
+                page_count=len(text_pages),
+                file_size_bytes=actual_size,
+                file_type=job.file_type.value,
+                chunks=chunks,
+            )
+            await asyncio.to_thread(
+                store.update_progress,
+                job.document_id,
+                chunks_processed=0,
+                total_chunks=len(chunks),
+            )
 
         # Step 3: Emit text_ready=True immediately so full-text compare can proceed without waiting for vectors
         await self._emit_event(
@@ -393,78 +413,82 @@ class IngestionWorker:
             total_chunks=len(chunks),
         )
 
-        # Step 4: Embed batches -> upsert Qdrant -> mark completed -> emit done event
-        embed_client = self._get_embed_client()
-        chunk_texts = [c["text"] for c in chunks]
-
-        async def _on_embed_progress(done: int, total: int) -> None:
-            await asyncio.to_thread(
-                store.update_progress,
-                job.document_id,
-                chunks_processed=done,
-                total_chunks=total,
-            )
-            await self._emit_event(
-                document_id=job.document_id,
-                filename=job.filename,
-                status="processing",
-                stage="embedding",
-                text_ready=True,
-                chunks_processed=done,
-                total_chunks=total,
-            )
-
-        embeddings = await embed_client.embed_batch(
-            chunk_texts,
-            batch_size=settings.embed_batch_size,
-            on_progress=_on_embed_progress,
-        )
-
-        await self._ensure_not_cancelled(job.document_id)
-
-        client = self._get_qdrant_client()
-        await asyncio.to_thread(self._ensure_qdrant_collection)
-        ingested_at = datetime.now(timezone.utc).isoformat()
-        content_hash = job.content_hash or compute_file_hash(file_path.read_bytes())
-
-        points: list[PointStruct] = []
-        for i, c in enumerate(chunks):
-            payload = {
-                "document_id": job.document_id,
-                "filename": job.filename,
-                "source": job.filename,
-                "chunk_index": c["chunk_index"],
-                "total_chunks": len(chunks),
-                "page": c.get("page", 0),
-                "heading": c.get("heading", ""),
-                "file_type": job.file_type.value,
-                "ingested_at": ingested_at,
-                "text": chunk_texts[i],
-                "content_hash": content_hash,
-            }
-            if "metadata" in c and isinstance(c["metadata"], dict):
-                for meta_k, meta_v in c["metadata"].items():
-                    if meta_k not in payload:
-                        payload[meta_k] = meta_v
-
-            points.append(
-                PointStruct(
-                    id=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{job.document_id}_chunk_{c['chunk_index']}")),
-                    vector=embeddings[i],
-                    payload=payload,
-                )
-            )
-
-        qdrant_batch_size = 100
-        for i in range(0, len(points), qdrant_batch_size):
+        # Step 4: Embed batches (1 at a time) -> upsert Qdrant -> mark completed -> emit done event
+        async with self._embed_sem:
             await self._ensure_not_cancelled(job.document_id)
-            b_slice = slice(i, i + qdrant_batch_size)
-            await asyncio.to_thread(
-                client.upsert,
-                collection_name=settings.qdrant_collection,
-                points=points[b_slice],
-                wait=True,
+            client = self._get_qdrant_client()
+            # Verify Qdrant reachability BEFORE burning Ollama CPU on embeddings
+            await asyncio.to_thread(self._ensure_qdrant_collection)
+
+            embed_client = self._get_embed_client()
+            chunk_texts = [c["text"] for c in chunks]
+
+            async def _on_embed_progress(done: int, total: int) -> None:
+                await asyncio.to_thread(
+                    store.update_progress,
+                    job.document_id,
+                    chunks_processed=done,
+                    total_chunks=total,
+                )
+                await self._emit_event(
+                    document_id=job.document_id,
+                    filename=job.filename,
+                    status="processing",
+                    stage="embedding",
+                    text_ready=True,
+                    chunks_processed=done,
+                    total_chunks=total,
+                )
+
+            embeddings = await embed_client.embed_batch(
+                chunk_texts,
+                batch_size=settings.embed_batch_size,
+                on_progress=_on_embed_progress,
             )
+
+            await self._ensure_not_cancelled(job.document_id)
+
+            ingested_at = datetime.now(timezone.utc).isoformat()
+            content_hash = job.content_hash or compute_file_hash(file_path.read_bytes())
+
+            points: list[PointStruct] = []
+            for i, c in enumerate(chunks):
+                payload = {
+                    "document_id": job.document_id,
+                    "filename": job.filename,
+                    "source": job.filename,
+                    "chunk_index": c["chunk_index"],
+                    "total_chunks": len(chunks),
+                    "page": c.get("page", 0),
+                    "heading": c.get("heading", ""),
+                    "file_type": job.file_type.value,
+                    "ingested_at": ingested_at,
+                    "text": chunk_texts[i],
+                    "content_hash": content_hash,
+                }
+                if "metadata" in c and isinstance(c["metadata"], dict):
+                    for meta_k, meta_v in c["metadata"].items():
+                        if meta_k not in payload:
+                            payload[meta_k] = meta_v
+
+                points.append(
+                    PointStruct(
+                        id=str(uuid.uuid5(uuid.NAMESPACE_DNS, f"{job.document_id}_chunk_{c['chunk_index']}")),
+                        vector=embeddings[i],
+                        payload=payload,
+                    )
+                )
+
+            qdrant_batch_size = 100
+            for i in range(0, len(points), qdrant_batch_size):
+                await self._ensure_not_cancelled(job.document_id)
+                b_slice = slice(i, i + qdrant_batch_size)
+                await asyncio.to_thread(
+                    client.upsert,
+                    collection_name=settings.qdrant_collection,
+                    points=points[b_slice],
+                    wait=True,
+                )
 
         await self._ensure_not_cancelled(job.document_id)
 

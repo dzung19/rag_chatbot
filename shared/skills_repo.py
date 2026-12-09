@@ -164,8 +164,8 @@ BASE_SKILLS = [
         "is_system": True,
         "icon": "ShieldCheck",
         "temp": 0.1,
-        "top_k": 5,
-        "prompt": "Act as a strict compliance auditor. Quote section headers, highlight conditions, prerequisites, penalties, and explicit constraints. Do not make assumptions.",
+        "top_k": 8,
+        "prompt": "Act as a strict compliance auditor. Quote section headers, highlight ALL conditions, limits, prerequisites, penalties, and explicit exceptions found in the context. List every relevant rule completely without summarizing away or omitting bullet points. Do not make assumptions.",
     },
     {
         "id": "email-memo-drafter",
@@ -221,7 +221,7 @@ BASE_SKILLS = [
         "icon": "Languages",
         "temp": None,
         "top_k": None,
-        "prompt": "Always formulate your answers in professional, natural Vietnamese business terminology, maintaining English technical terms in parentheses if necessary. Do NOT answer in English, even if the context is English.",
+        "prompt": "Always formulate your answers in professional, natural Vietnamese business terminology, maintaining English technical terms in parentheses if necessary. Do NOT answer in English, even if the context is English. Preserve ALL facts, numbers, limits, conditions, and exceptions from the context in full detail; never summarize or omit any bullet points when answering in Vietnamese.",
     },
     {
         "id": "concise-tldr",

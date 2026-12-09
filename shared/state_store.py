@@ -554,6 +554,25 @@ class StateStore:
             stmt = select(FullDocument.document_id).where(FullDocument.document_id == document_id)
             return session.scalar(stmt) is not None
 
+    def get_document_chunks(self, document_id: str) -> list[dict]:
+        """Fetch persisted chunks for a document ordered by chunk_index."""
+        with self.SessionLocal() as session:
+            stmt = (
+                select(DocumentChunk)
+                .where(DocumentChunk.document_id == document_id)
+                .order_by(DocumentChunk.chunk_index.asc())
+            )
+            rows = session.scalars(stmt).all()
+            return [
+                {
+                    "chunk_index": r.chunk_index,
+                    "page": r.page,
+                    "heading": r.heading,
+                    "text": r.text,
+                }
+                for r in rows
+            ]
+
     def delete_full_document(self, document_id: str) -> bool:
         """Delete full document from PostgreSQL."""
         with self.SessionLocal() as session:
