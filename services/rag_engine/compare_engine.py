@@ -417,6 +417,20 @@ def extract_document_containers(full_text: str, is_checklist: bool = False) -> l
                     if cbm_raw == "N/A":
                         cbm_raw = f"{tbl_wc.group(2).strip()} CBM"
 
+            # Fallback 2 for unitless tabular BL rows: '<type/seal> | <pkgs_int> | <weight_dec> | <cbm_dec>'
+            if not is_checklist and (pkgs_raw == "N/A" or weight_raw == "N/A" or cbm_raw == "N/A"):
+                tbl_pwc = re.search(
+                    r"\|\s*(\d[\d,]*)\s*\|\s*(\d[\d,]*\.\d+)\s*\|\s*(\d[\d,]*\.\d+)\b",
+                    strict_block,
+                )
+                if tbl_pwc:
+                    if pkgs_raw == "N/A":
+                        pkgs_raw = f"{tbl_pwc.group(1).strip()} CARTONS"
+                    if weight_raw == "N/A":
+                        weight_raw = f"{tbl_pwc.group(2).strip()} KGS"
+                    if cbm_raw == "N/A":
+                        cbm_raw = f"{tbl_pwc.group(3).strip()} CBM"
+
             # Fallback for Checklist: sum item rows `(0001) ... <sets> <pkgs> <weight> <cbm>` if S-TOTAL was cut off
             if is_checklist and (pkgs_raw == "N/A" or weight_raw == "N/A"):
                 item_rows = re.findall(
@@ -501,9 +515,9 @@ def extract_document_containers(full_text: str, is_checklist: bool = False) -> l
             cont_type = "N/A"
             type_raw = "N/A"
 
-        # Extract Delivery / Movement term (supports 'BAC NINH | CY / LONG BEACH | CY', 'CY / ... SDD', 'CY - CY', etc.)
+        # Extract Delivery / Movement term (supports 'BAC NINH | CY / LONG BEACH | CY', 'CY / ... SDD', 'CY - CY', 'CYtoCY', etc.)
         term_m = re.search(
-            r"(\b(?:CY|CFS)(?:\s*\|\s*|\s+)[/\-](?:\s*\|\s*|\s+|[A-Z\s|]*\|\s*)(?:CY|SDD|DOOR|CFS)\b|[A-Z\s]+CY\s*/\s*[A-Z\s]+(?:CY|SDD)|\b(?:CY\s*[\-/]\s*CY|CY\s*[\-/]\s*DOOR|CFS\s*[\-/]\s*CFS|CFS\s*[\-/]\s*DOOR)\b)",
+            r"(\b(?:CY|CFS)(?:\s*\|\s*|\s+)[/\-](?:\s*\|\s*|\s+|[A-Z\s|]*\|\s*)(?:CY|SDD|DOOR|CFS)\b|[A-Z\s]+CY\s*/\s*[A-Z\s]+(?:CY|SDD)|\b(?:CY|CFS|DOOR)\s*(?:[\-/]|TO)\s*(?:CY|CFS|DOOR)\b)",
             strict_block,
             re.I,
         )
@@ -512,9 +526,14 @@ def extract_document_containers(full_text: str, is_checklist: bool = False) -> l
         if term_m:
             movement_raw = " ".join(term_m.group(1).replace("|", " ").split())
             tm_up = movement_raw.upper()
-            lhs = tm_up.split("/")[0] if "/" in tm_up else tm_up.split("-")[0]
-            rhs = tm_up.split("/")[-1] if "/" in tm_up else tm_up.split("-")[-1]
-            orig_term = "CFS" if "CFS" in lhs else "CY"
+            if "/" in tm_up:
+                lhs, rhs = tm_up.split("/", 1)
+            elif "-" in tm_up:
+                lhs, rhs = tm_up.split("-", 1)
+            else:
+                parts_to = re.split(r"\s*TO\s*", tm_up, maxsplit=1)
+                lhs, rhs = (parts_to[0], parts_to[-1])
+            orig_term = "DOOR" if "DOOR" in lhs else ("CFS" if "CFS" in lhs else "CY")
             if "SDD" in rhs or "DOOR" in rhs:
                 dest_term = "DOOR"
             elif "CFS" in rhs:
@@ -1346,11 +1365,55 @@ def extract_delivery_to_comparison(
 
         return consolidate_candidates(values)
 
+    def extract_checklist_sap_delivery_to(text: str) -> list[str]:
+        """Extract authoritative 'DELIVERY TO | SAP CODE: ...' party block from Check List."""
+        norm_text = unicodedata.normalize("NFKC", text or "").replace("\r\n", "\n").replace("\r", "\n")
+        sap_header_re = re.compile(
+            r"^[ \t]*DELIVERY[ \t]+TO(?:[ \t]*\|[ \t]*|[ \t]+)SAP[ \t]*CODE\b[^\n]*$",
+            re.IGNORECASE,
+        )
+        sap_stop_re = re.compile(
+            r"^(?:"
+            r"CONSIGNEE\b|SHIPPER\b|NOTIFY\b"
+            r"|DELIVERY[ \t]+TO\b"
+            r"|PLACE[ \t]+OF\b|PORT[ \t]+OF\b"
+            r"|INVOICE[ \t]*NO\b|ORDER[ \t]*NO\b|TTL\b|TOTAL\b|G-TOTAL\b|S-TOTAL\b"
+            r"|STUFFING[ \t]*PLAN\b|BILL[ \t]+OF[ \t]+LADING\b|FREIGHT\s*:"
+            r"|===|###|\*"
+            r")",
+            re.IGNORECASE,
+        )
+        found: list[str] = []
+        lines = norm_text.splitlines()
+        for idx, line in enumerate(lines):
+            if not sap_header_re.match(line):
+                continue
+            block_lines: list[str] = []
+            for next_ln in lines[idx + 1:]:
+                stripped = next_ln.strip()
+                if not stripped:
+                    continue
+                if sap_stop_re.match(stripped):
+                    break
+                left_col = stripped.split("|", 1)[0].strip()
+                if not left_col or sap_stop_re.match(left_col):
+                    break
+                block_lines.append(left_col)
+            val = clean_value("\n".join(block_lines))
+            if has_value(val) and val not in found:
+                found.append(val)
+        return consolidate_candidates(found)
+
     # Checklist must always use DELIVERY TO, never the standalone TO field.
-    cl_2d_deliv = clean_value(cl_data.get_value("delivery_to")) if cl_data else ""
-    cl_raw_values = extract_values(checklist_text, "DELIVERY TO")
-    cl_combined = ([cl_2d_deliv] if (cl_2d_deliv and has_value(cl_2d_deliv)) else []) + cl_raw_values
-    cl_values = consolidate_candidates(cl_combined)
+    # Prioritize the dedicated 'DELIVERY TO | SAP CODE: ...' party block when present.
+    cl_sap_values = extract_checklist_sap_delivery_to(checklist_text)
+    if cl_sap_values:
+        cl_values = cl_sap_values
+    else:
+        cl_2d_deliv = clean_value(cl_data.get_value("delivery_to")) if cl_data else ""
+        cl_raw_values = extract_values(checklist_text, "DELIVERY TO")
+        cl_combined = ([cl_2d_deliv] if (cl_2d_deliv and has_value(cl_2d_deliv)) else []) + cl_raw_values
+        cl_values = consolidate_candidates(cl_combined)
 
     # Exact field first. Alternatives must be explicitly configured.
     bl_values: list[str] = []
@@ -1480,11 +1543,19 @@ def _clean_party_block(value: str) -> str:
         "TERMSANDCONDITIONS",
         "OCEANFREIGHTFORWARDING",
         "WEBSITEATHTTPS",
+        "PRECARRIAGEBY",
+        "PLACEOFRECEIPT",
+        "OCEANVESSEL",
         "VESSELANDVOYAGE",
         "PLACEANDDATEOFISSUE",
         "PLACEOFDELIVERY",
         "PORTOFLOADING",
         "PORTOFDISCHARGE",
+        "TYPEOFMOVE",
+    )
+    inline_stop_re = re.compile(
+        r"\b(?:Pre-?carriage\s*by|Place\s*of\s*Receipt|Port\s*of\s*Loading|Port\s*of\s*Discharge|Place\s*of\s*Delivery|Ocean\s*Vessel)\b",
+        re.I,
     )
 
     for raw_line in (value or "").splitlines():
@@ -1500,6 +1571,11 @@ def _clean_party_block(value: str) -> str:
             pattern in compact_line
             for pattern in stop_patterns
         ):
+            m_inline = inline_stop_re.search(left_column)
+            if m_inline and m_inline.start() > 0:
+                prefix = left_column[:m_inline.start()].strip()
+                if prefix:
+                    cleaned_lines.append(prefix)
             break
 
         cleaned_lines.append(left_column)
@@ -2450,8 +2526,8 @@ def _expand_gtotal_invoice_tokens(raw_inv: str) -> list[str]:
             val = f"{current_prefix}-{m_full.group(2).upper()}"
             if val not in expanded:
                 expanded.append(val)
-        elif current_prefix and re.match(r"^[0-9]{1,2}$", tok):
-            val = f"{current_prefix}-{tok}"
+        elif current_prefix and re.match(r"^(?:[0-9]{1,2}|[A-Z])$", tok, re.I):
+            val = f"{current_prefix}-{tok.upper()}"
             if val not in expanded:
                 expanded.append(val)
         elif re.match(r"^[A-Z0-9]{5,}$", tok, re.I):
@@ -2484,11 +2560,22 @@ def extract_invoice_comparison(checklist_text: str, bl_text: str = "") -> dict:
     if m_gt:
         row = m_gt.group(1)
         cols = [c.strip() for c in row.split("|")]
-        if len(cols) >= 2:
-            gtotal_raw = cols[1]
-        else:
-            gtotal_raw = row
-        gtotal_invoices = _expand_gtotal_invoice_tokens(gtotal_raw)
+        gtotal_lines = [cols[1] if len(cols) >= 2 else row]
+        # Collect continuation lines immediately below G-TOTAL invoice row (e.g. '824761-8 9 A B C D E F', '824761-G H')
+        after_gt = checklist_text[m_gt.end():]
+        for next_ln in after_gt.splitlines():
+            s_ln = next_ln.strip()
+            if not s_ln:
+                break
+            if re.match(r"^[A-Z0-9]{4,}-[A-Z0-9]+(?:\s+[A-Z0-9]{1,2})*\s*$", s_ln, re.I):
+                gtotal_lines.append(s_ln)
+            else:
+                break
+        gtotal_raw = " / ".join(gtotal_lines)
+        for gln in gtotal_lines:
+            for tok in _expand_gtotal_invoice_tokens(gln):
+                if tok not in gtotal_invoices:
+                    gtotal_invoices.append(tok)
     else:
         m_gt2 = re.search(r"G-TOTAL[\s\S]{0,300}?(?:\*\*Sea Waybill / B/L No\.\*\*:\s*[A-Z0-9-]+\s+([^\r\n]+))", checklist_text, re.I)
         if m_gt2:
@@ -2803,37 +2890,117 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
             f"BL = `{len(bl_conts)} ({bl_cont_nos}) / {bl_disp_8}` => Kết quả: {v_19}."
         )
 
-        cl_terms = [c["movement"] for c in cl_conts if c.get("movement") and c["movement"] != "N/A"]
-        bl_terms = [c["movement"] for c in bl_conts if c.get("movement") and c["movement"] != "N/A"]
-        if not bl_terms:
-            m_bl_term = re.search(r"\b(CY\s*[\-/]\s*CY|CY\s*[\-/]\s*DOOR|CFS\s*[\-/]\s*CFS|CFS\s*[\-/]\s*DOOR)\b", bl_text, re.I)
-            if m_bl_term:
-                bl_terms = [re.sub(r"\s+", "", m_bl_term.group(1).upper()).replace("/", "-")]
-        if not bl_terms:
-            m_orig = re.search(
-                r"(?:\*\*5\.\s*Place\s*of\s*Receipt\*\*:\s*[^\n]*?|Place\s*of\s*Receipt[^\n|]*?)\b(CY|CFS|DOOR)\b",
-                bl_text,
-                re.I,
+    cl_terms = [c["movement"] for c in cl_conts if c.get("movement") and c["movement"] != "N/A"]
+    bl_terms = [c["movement"] for c in bl_conts if c.get("movement") and c["movement"] != "N/A"]
+    bl_raw_ex = next((c["movement_raw"] for c in bl_conts if c.get("movement_raw") and c["movement_raw"] != "N/A"), "")
+    if not bl_terms:
+        m_bl_term = re.search(
+            r"\b(CY|CFS|DOOR)\s*(?:[\-/]|TO)\s*(CY|CFS|DOOR)\b",
+            bl_text,
+            re.I,
+        )
+        if m_bl_term:
+            bl_raw_ex = m_bl_term.group(0).strip()
+            bl_terms = [f"{m_bl_term.group(1).upper()}-{m_bl_term.group(2).upper()}"]
+    if not bl_terms:
+        m_orig = re.search(
+            r"(?:\*\*5\.\s*Place\s*of\s*Receipt\*\*:\s*[^\n]*?|Place\s*of\s*Receipt[^\n|]*?)\b(CY|CFS|DOOR)\b",
+            bl_text,
+            re.I,
+        )
+        m_dest = re.search(
+            r"(?:\*\*9\.\s*Place\s*of\s*Delivery\*\*:\s*[^\n]*?|Place\s*of\s*Delivery[^\n]*\n[^\n]*?)\b(CY|CFS|DOOR)\b",
+            bl_text,
+            re.I,
+        )
+        if m_orig and m_dest:
+            bl_terms = [f"{m_orig.group(1).upper()}-{m_dest.group(1).upper()}"]
+    if cl_terms and bl_terms:
+        cl_term_norm = cl_terms[0]
+        bl_term_norm = bl_terms[0]
+        cl_raw_ex = next((c["movement_raw"] for c in cl_conts if c.get("movement_raw") != "N/A"), cl_term_norm)
+        bl_disp_20 = f"{bl_raw_ex} ({bl_term_norm})" if (bl_raw_ex and bl_raw_ex.upper() != bl_term_norm) else bl_term_norm
+        term_ok = cl_term_norm == bl_term_norm
+        v_20 = "**ĐÚNG** (Bảng 1)" if term_ok else "**SAI** (Bảng 2)"
+        lines.append(
+            f"- Hạng mục 20 (`Delivery term`): BL Check List = `{cl_raw_ex} ({cl_term_norm})` | "
+            f"BL = `{bl_disp_20}` => Kết quả: {v_20}."
+        )
+
+    # 1.5 Extract Item 15 (PORT OF DISCHARGE: VIA <-> PORT OF DISCHARGE) & Item 16 (PLACE OF DELIVERY: TO <-> PLACE OF DELIVERY)
+    cl_via = cl_data.get_value("via_port") if cl_data else ""
+    if not cl_via:
+        m_via_box = re.search(r"\*\*Via \(Request\)\*\*:\s*([^\n|]+)", checklist_text, re.I)
+        if m_via_box:
+            cl_via = m_via_box.group(1).strip()
+    if not cl_via:
+        m_via_col = re.search(
+            r"\bVIA(?:\s*\|\s*|\s+)ETA\b[^\n]*\n\s*([^\n|]+?)(?:\s*\|\s*|\s{2,})\d{4}",
+            checklist_text,
+            re.I,
+        )
+        if m_via_col:
+            cl_via = m_via_col.group(1).strip()
+    if cl_via and re.search(r"^(?:N/A|NONE|TRỐNG|-+)$", cl_via.strip(), re.I):
+        cl_via = ""
+
+    bl_pod = bl_data.get_value("port_of_discharge") if bl_data else ""
+    bl_pod_is_known_empty = bool(
+        bl_data
+        and "port_of_discharge" in bl_data.fields
+        and bl_data.fields["port_of_discharge"].is_empty
+    )
+    if not bl_pod and not bl_pod_is_known_empty:
+        m_pod_box = re.search(r"\*\*8\. Port of Discharge\*\*:\s*([^\n]+)", bl_text, re.I)
+        if m_pod_box:
+            raw_pod = m_pod_box.group(1).strip()
+            raw_pod = re.sub(r"\(\s*(?:Combined\s+Transport\s+ONLY|see\s+Clause|If\s*Merchant)[^)]*\)?", "", raw_pod, flags=re.I)
+            raw_pod = raw_pod.replace("|", " ").strip(" :.-*\t")
+            if raw_pod and not re.search(r"^(?:N/A|TRỐNG|^X{4,}$)", raw_pod, re.I):
+                bl_pod = raw_pod
+    if not bl_pod and not bl_pod_is_known_empty:
+        for m_pod_hdr in re.finditer(
+            r"^([^\n]*\bPort\s*of\s*Discharge\b[^\n]*)\n([^\n]+)",
+            bl_text,
+            re.I | re.MULTILINE,
+        ):
+            hdr_cols = [c.strip() for c in m_pod_hdr.group(1).split("|")]
+            val_cols = [c.strip() for c in m_pod_hdr.group(2).split("|")]
+            target_idx = next(
+                (i for i, c in enumerate(hdr_cols) if re.search(r"Port\s*of\s*Discharge\b", c, re.I)),
+                -1,
             )
-            m_dest = re.search(
-                r"(?:\*\*9\.\s*Place\s*of\s*Delivery\*\*:\s*[^\n]*?|Place\s*of\s*Delivery[^\n]*\n[^\n]*?)\b(CY|CFS|DOOR)\b",
-                bl_text,
-                re.I,
+            if 0 <= target_idx < len(val_cols):
+                cand = re.sub(r"\s+(?:CY|DOOR|CFS|SDD)\s*$", "", val_cols[target_idx], flags=re.I).strip(" :.-*\t")
+                if cand and not re.search(r"TRỐNG|N/A|^X{4,}$", cand, re.I):
+                    bl_pod = cand
+                    break
+
+    if cl_via or bl_pod:
+        if cl_via and bl_pod:
+            clean_cl_via = re.sub(r"[^A-Z0-9]", "", cl_via.upper())
+            clean_bl_pod_15 = re.sub(r"[^A-Z0-9]", "", bl_pod.upper())
+            pod_ok = bool(
+                clean_cl_via
+                and clean_bl_pod_15
+                and ((clean_cl_via in clean_bl_pod_15) or (clean_bl_pod_15 in clean_cl_via))
             )
-            if m_orig and m_dest:
-                bl_terms = [f"{m_orig.group(1).upper()}-{m_dest.group(1).upper()}"]
-        if cl_terms and bl_terms:
-            cl_term_norm = cl_terms[0]
-            bl_term_norm = bl_terms[0]
-            cl_raw_ex = next((c["movement_raw"] for c in cl_conts if c.get("movement_raw") != "N/A"), cl_term_norm)
-            term_ok = cl_term_norm == bl_term_norm
-            v_20 = "**ĐÚNG** (Bảng 1)" if term_ok else "**SAI** (Bảng 2)"
             lines.append(
-                f"- Hạng mục 20 (`Delivery term`): BL Check List = `{cl_raw_ex} ({cl_term_norm})` | "
-                f"BL = `{bl_term_norm}` => Kết quả: {v_20}."
+                f"- Hạng mục 15 (`PORT OF DISCHARGE`): Cột `Dữ liệu BL Check List` = `{cl_via}` (trường `VIA`) | "
+                f"Cột `Dữ liệu BL` = `{bl_pod}` => Kết quả bắt buộc: **{'ĐÚNG' if pod_ok else 'SAI'}** "
+                f"({'Bảng 1' if pod_ok else 'Bảng 2'})."
+            )
+        elif cl_via:
+            lines.append(
+                f"- Hạng mục 15 (`PORT OF DISCHARGE`): Cột `Dữ liệu BL Check List` = `{cl_via}` (trường `VIA`) | "
+                f"Cột `Dữ liệu BL` = `Không tìm thấy trên BL` => Kết quả bắt buộc: **KHÔNG TÌM THẤY** (Bảng 2)."
+            )
+        else:
+            lines.append(
+                f"- Hạng mục 15 (`PORT OF DISCHARGE`): Cột `Dữ liệu BL Check List` = `Không có dữ liệu (ô VIA trống)` | "
+                f"Cột `Dữ liệu BL` = `{bl_pod}` => Kết quả bắt buộc: **KHÔNG TÌM THẤY** (Bảng 2)."
             )
 
-    # 1.5 Extract Item 15 (PORT OF DISCHARGE) & Item 16 (PLACE OF DELIVERY)
     cl_to = cl_data.get_value("to_port") if cl_data else ""
     if not cl_to:
         m_to_box = re.search(r"\*\*To \(Request\)\*\*:\s*([^\n|]+)", checklist_text, re.I)

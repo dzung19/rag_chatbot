@@ -109,13 +109,33 @@ def _is_garbled_native_text(native_text: str, *, log: bool = True) -> bool:
         if log:
             logger.warning("Detected garbled PDF font encoding (symbol_ratio=%.2f); forcing OCR.", symbol_ratio)
         return True
+    # Detect partial broken CMap encoding (e.g. Caesar-shifted ASCII tokens like '+$,3+21*', '&$57216', '21%2$5\'', ')5(,*+7')
+    cmap_garble_tokens = re.findall(
+        r"(?:^|\s)(?=\S*[$%&'*+<>?])(?=\S*[0-9])([!\"#$%&'()*+,./:;<=>?0-9]{3,})(?=\s|$)",
+        stripped,
+    )
+    cmap_garble_tokens = [
+        tok for tok in cmap_garble_tokens
+        if not re.match(r"^(?:[$+]\d[\d,.\-]*|\(\+?\d[\d,.\-]*\))$", tok)
+    ]
+    if len(cmap_garble_tokens) >= 3:
+        if log:
+            logger.warning(
+                "Detected partial garbled PDF font encoding (%d broken CMap tokens, e.g. %s); forcing OCR.",
+                len(cmap_garble_tokens),
+                ", ".join(cmap_garble_tokens[:5]),
+            )
+        return True
+
     ascii_ratio = sum(1 for c in non_ws if ord(c) < 128) / len(non_ws)
     alpha_words = re.findall(r"[A-Za-z]{2,}", stripped)
     if ascii_ratio > 0.90 and len(alpha_words) >= 15:
         common_hits = re.findall(
-            r"\b(?:THE|AND|FOR|OF|TO|IN|ON|BY|OR|IS|AS|AT|WITH|FROM|SHIPPER|CONSIGNEE|NOTIFY|"
-            r"PORT|VESSEL|CONTAINER|BILL|WAYBILL|TOTAL|DATE|PAGE|INVOICE|FREIGHT|GOODS|WEIGHT|"
-            r"CBM|KGS|CARRIER|DELIVERY|RECEIPT|LOADING|DISCHARGE|ORDER|NUMBER|ADDRESS)\b",
+            r"\b(?:THE|AND|FOR|WITH|FROM|THAT|THIS|NOT|ARE|ALL|HAS|HAVE|WILL|PER|QTY|PCS|PKG|PKGS|"
+            r"SHIPPER|CONSIGNEE|NOTIFY|PORT|VESSEL|CONTAINER|BILL|WAYBILL|TOTAL|DATE|PAGE|INVOICE|"
+            r"FREIGHT|GOODS|WEIGHT|CBM|KGS|CARRIER|DELIVERY|RECEIPT|LOADING|DISCHARGE|ORDER|NUMBER|"
+            r"ADDRESS|SEAL|MARKS|PACKAGES|CARTONS|GROSS|NET|ATTACHED|LIST|SHEET|DESCRIPTION|QUANTITY|"
+            r"MEASUREMENT|PALLETS|PRINTER|COPIER|LASER|MODEL|PART|CODE|ITEM|UNIT|TYPE|SIZE|NAME)\b",
             stripped,
             re.I,
         )
@@ -254,16 +274,16 @@ _BL_LABEL_ANCHORS: list[tuple[str, re.Pattern[str]]] = [
     ("Forwarding Agent", re.compile(r"^Forwarding\s+Agent(?:\s+and\s+References)?(?:\s+FMC/CHB\s+No\.?)?\b", re.I)),
     ("Point and Country of Origin", re.compile(r"^Point\s+and\s+Country\s+of\s+Origin\b", re.I)),
     ("Delivery To", re.compile(r"^Delivery\s+To\b", re.I)),
-    ("4. Pre-Carriage by", re.compile(r"^(?:4\.?\s*)?(?:Combined\s+Transport\s*\*?\s*)?Pre-Carriage\s+by\b", re.I)),
-    ("5. Place of Receipt", re.compile(r"^(?:5\.?\s*)?(?:Combined\s+Transport\s*\*?\s*)?Place\s+of\s+Receipt\b", re.I)),
-    ("6. Ocean Vessel / Voy. No.", re.compile(r"^(?:6\.?\s*)?(?:Ocean\s+)?Vessel(?:\s*[/]?\s*Voy\.?\s*No\.?)?", re.I)),
-    ("7. Port of Loading", re.compile(r"^(?:7\.?\s*)?Port\s+of\s+Loading\b", re.I)),
-    ("Service Contract No.", re.compile(r"^Service\s+Contract\s+No\.?", re.I)),
-    ("Doc. Form No.", re.compile(r"^Doc\.?\s+Form\s+No\.?", re.I)),
-    ("Port of Discharge Agent", re.compile(r"^Port\s+of\s+Discharge\s+Agent\b", re.I)),
-    ("8. Port of Discharge", re.compile(r"^(?:8\.?\s*)?Port\s+of\s+Discharge\b(?!\s+Agent)", re.I)),
-    ("9. Place of Delivery", re.compile(r"^(?:9\.?\s*)?(?:Combined\s+Transport\s*\*?\s*)?Place\s+of\s+Delivery\b", re.I)),
-    ("Type of Movement", re.compile(r"^Type\s+of\s+Movement\b", re.I)),
+    ("4. Pre-Carriage by", re.compile(r"^(?:4\.?\s*)?(?:Combined\s*Transport\s*\*?\s*)?Pre-?Carriage\s*by\b", re.I)),
+    ("5. Place of Receipt", re.compile(r"^(?:5\.?\s*)?(?:Combined\s*Transport\s*\*?\s*)?Place\s*of\s*Receipt\b", re.I)),
+    ("6. Ocean Vessel / Voy. No.", re.compile(r"^(?:6\.?\s*)?(?:Ocean\s*)?Vessel(?:\s*[/]?\s*Voy\.?\s*No\.?)?", re.I)),
+    ("7. Port of Loading", re.compile(r"^(?:7\.?\s*)?Port\s*of\s*Loading\b", re.I)),
+    ("Service Contract No.", re.compile(r"^Service\s*Contract\s*No\.?", re.I)),
+    ("Doc. Form No.", re.compile(r"^Doc\.?\s*Form\s*No\.?", re.I)),
+    ("Port of Discharge Agent", re.compile(r"^Port\s*of\s*Discharge\s*Agent\b", re.I)),
+    ("8. Port of Discharge", re.compile(r"^(?:8\.?\s*)?Port\s*of\s*Discharge\b(?!\s*Agent)", re.I)),
+    ("9. Place of Delivery", re.compile(r"^(?:9\.?\s*)?(?:Combined\s*Transport\s*\*?\s*)?Place\s*of\s*Delivery\b", re.I)),
+    ("Type of Movement", re.compile(r"^Type\s*of\s*Move(?:ment)?\b", re.I)),
     ("10. Total Number of Containers/Packages", re.compile(r"^10\.?\s*Total\s+Number\s+of\s+Containers(?:\s+and/or\s+Packages\s*\(in\s+words\))?", re.I)),
     ("Date Laden on Board / On Board Date", re.compile(r"^(?:Shipped\s+on\s+Board\s+Date|Date\s+Laden\s+on\s+Board|Laden\s+on\s+Board|Shipped\s+on\s+Board|On\s+Board\s+Date|Received\s+Date)\b", re.I)),
     ("Place and Date of Issue (Nơi & Ngày phát hành B/L)", re.compile(r"^(?:Place\s+and\s+Date\s+of\s+Issue|Date\s+of\s+Issue|Issue\s+Date)\b", re.I)),
@@ -843,22 +863,16 @@ def _extract_bl_anchor_boxes(
     anchors.sort(key=lambda a: (round(a["y0"] / 6.0), a["x0"]))
 
     # Also detect where tabular/cargo sections start
+    _cargo_start_re = re.compile(
+        r"MARKS\s*(?:AND|[.&/])\s*NOS|DESCRIPTION\s*OF\s*(?:GOODS|AOODS|PACKAGES)|"
+        r"PARTICULARS\s*FURNISHED|STUFFING\s*PLAN|ORDER\s*NO\.|INVOICE\s*NO\.|"
+        r"NUMBER\s*AND\s*KIND\s*OF\s*PACKA",
+        re.I,
+    )
     cargo_top_y = page_height * 0.85
     for vl in visual_lines:
         line_up = vl.render_plain().upper()
-        if any(
-            kw in line_up
-            for kw in (
-                "MARKS AND NOS",
-                "MARKS & NOS",
-                "DESCRIPTION OF GOODS",
-                "DESCRIPTION OF PACKAGES",
-                "PARTICULARS FURNISHED",
-                "STUFFING PLAN",
-                "ORDER NO.",
-                "INVOICE NO.",
-            )
-        ):
+        if _cargo_start_re.search(line_up):
             cargo_top_y = vl.y0 - 2.0
             break
 
@@ -866,9 +880,19 @@ def _extract_bl_anchor_boxes(
 
     extracted: list[tuple[str, str]] = []
 
+    _party_box_labels = (
+        "1. Shipper",
+        "2. Consignee",
+        "3. Notify Party",
+        "Notify Party 2 / Also Notify",
+        "Delivery To",
+        "Forwarding Agent",
+    )
+
     for idx, anc in enumerate(anchors):
         ax0 = anc["x0"] - 4.0
         ay0 = anc["y0"] - 2.0
+        is_party_box = anc["label"] in _party_box_labels or anc["label"].startswith(("1.", "2.", "3.", "Notify"))
 
         # 1. Determine right boundary (box_x1):
         # Look for another anchor on roughly the same row, a vertical grid line, or detected column gutter
@@ -880,8 +904,11 @@ def _extract_bl_anchor_boxes(
                 continue
             if other["x0"] > anc["x0"] + 25.0 and abs(other["y0"] - anc["y0"]) < 14.0:
                 right_candidates.append(other["x0"] - 3.0)
+        # Only treat a vertical line as a right wall if it actually spans down into the box body
+        # (ignores logo dividers above the label and short sub-box dividers on the header bar).
+        min_v_bottom = anc["y1"] + (20.0 if is_party_box else 4.0)
         for vx, vy0, vy1 in v_lines:
-            if vx > anc["x0"] + 35.0 and vy0 <= anc["y1"] + 10.0 and vy1 >= anc["y0"] - 10.0:
+            if vx > anc["x0"] + 35.0 and vy0 <= anc["y1"] + 8.0 and vy1 >= min_v_bottom:
                 right_candidates.append(vx)
         box_x1 = min(right_candidates)
 
@@ -894,16 +921,9 @@ def _extract_bl_anchor_boxes(
         for vl in visual_lines:
             if vl.y0 > anc["y1"]:
                 line_up = vl.render_plain().upper()
-                if any(
+                if _cargo_start_re.search(line_up) or any(
                     kw in line_up
                     for kw in (
-                        "MARKS AND NOS",
-                        "MARKS & NOS",
-                        "DESCRIPTION OF GOODS",
-                        "DESCRIPTION OF PACKAGES",
-                        "PARTICULARS FURNISHED",
-                        "STUFFING PLAN",
-                        "ORDER NO.",
                         "===============",
                         "SEA WAYBILL STANDARD EDITION",
                         "TERMS CONTINUED ON REVERSE",
@@ -1520,6 +1540,20 @@ def _append_shipping_structured_summary(page_text: str, page_num: int) -> str:
                     r"(\d[\d,.]*)\s*(?:cbm|m3|mtq|cu\.?\s*m\.?)\b", block, re.I
                 ) or re.search(r"(?:cbm|m3|mtq|cu\.?\s*m\.?)\b[:\s]*(\d[\d,.]*)", block, re.I)
                 cbm_str = f"{c_m.group(1).rstrip('.')} CBM" if c_m else "N/A"
+
+                # Fallback for unitless tabular BL rows: '<type> | <pkgs> | <weight> | <cbm>'
+                if pkgs_str == "N/A" or weight_str == "N/A" or cbm_str == "N/A":
+                    tbl_pwc = re.search(
+                        r"\|\s*(\d[\d,]*)\s*\|\s*(\d[\d,]*\.\d+)\s*\|\s*(\d[\d,]*\.\d+)\b",
+                        block,
+                    )
+                    if tbl_pwc:
+                        if pkgs_str == "N/A":
+                            pkgs_str = f"{tbl_pwc.group(1).strip()} CARTONS"
+                        if weight_str == "N/A":
+                            weight_str = f"{tbl_pwc.group(2).strip()} KGS"
+                        if cbm_str == "N/A":
+                            cbm_str = f"{tbl_pwc.group(3).strip()} CBM"
 
             # 1.3 Seal No
             s_m = re.search(

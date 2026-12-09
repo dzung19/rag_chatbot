@@ -208,12 +208,164 @@ def parse_compare_tables(md: str) -> Tuple[List[List[str]], str, List[List[str]]
     return t1_rows, t1_summary, t2_rows, t2_summary
 
 
+def _split_csv_items(raw: str) -> List[str]:
+    """Split comma-space separated items without breaking thousands commas (e.g. '7,568.000 KGS')."""
+    if not raw:
+        return []
+    cleaned = re.sub(r"\s*\(\s*Tổng\s*:[^)]*\)\s*$", "", raw.strip(), flags=re.I)
+    return [part.strip() for part in re.split(r",\s+", cleaned) if part.strip()]
+
+
+def _normalize_container_type_short(raw: str) -> str:
+    """Shorten verbose container type like '40HC:40FT... (40HC)' to '40HC' when parenthesized."""
+    if not raw:
+        return ""
+    m = re.search(r"\(([A-Z0-9]{3,6})\)\s*$", raw.strip(), re.I)
+    if m:
+        return m.group(1).upper()
+    return raw.strip()
+
+
+def _values_match_for_item(stt: str, cl_val: str, bl_val: str) -> bool:
+    """Compare a single container's Check List vs BL cell value."""
+    cl_s = (cl_val or "").strip()
+    bl_s = (bl_val or "").strip()
+    if not cl_s or not bl_s or "N/A" in cl_s.upper() or "N/A" in bl_s.upper():
+        return False
+    if stt in ("9", "10", "11"):
+        m_cl = re.search(r"\d[\d,.]*", cl_s)
+        m_bl = re.search(r"\d[\d,.]*", bl_s)
+        if not m_cl or not m_bl:
+            return False
+        try:
+            v_cl = float(m_cl.group(0).replace(",", ""))
+            v_bl = float(m_bl.group(0).replace(",", ""))
+            tol = 0.01 if stt == "10" else 0.001
+            return abs(v_cl - v_bl) < tol
+        except ValueError:
+            return False
+    return re.sub(r"[^A-Z0-9]", "", cl_s.upper()) == re.sub(r"[^A-Z0-9]", "", bl_s.upper())
+
+
+def _expand_container_rows_for_excel(
+    t1_rows: List[List[str]],
+    t2_rows: List[List[str]],
+) -> Tuple[List[List[str]], List[List[str]]]:
+    """Expand grouped container items (STT 6..11) into per-container rows grouped by container."""
+    container_stts = ("6", "7", "8", "9", "10", "11")
+    default_labels = {
+        "6": "CONTAINER NO.",
+        "7": "SEAL NO.",
+        "8": "CONTAINER TYPE",
+        "9": "P'KGS",
+        "10": "WEIGHT",
+        "11": "MEASUREMENT/M3",
+    }
+
+    by_stt: dict[str, tuple[bool, List[str]]] = {}
+    for r in t1_rows:
+        stt = str(r[0]).strip()
+        if stt in container_stts and stt not in by_stt:
+            by_stt[stt] = (True, r)
+    for r in t2_rows:
+        stt = str(r[0]).strip()
+        if stt in container_stts and stt not in by_stt:
+            by_stt[stt] = (False, r)
+
+    if "6" not in by_stt:
+        return t1_rows, t2_rows
+
+    _, row6 = by_stt["6"]
+    cl_conts = _split_csv_items(row6[2])
+    bl_conts = _split_csv_items(row6[3])
+    if not cl_conts or len(cl_conts) != len(bl_conts):
+        return t1_rows, t2_rows
+    if not all(re.match(r"^[A-Z]{4}\d{7}$", c, re.I) for c in cl_conts):
+        return t1_rows, t2_rows
+
+    n_conts = len(cl_conts)
+    parsed_items: dict[str, tuple[bool, str, List[str], List[str], str]] = {}
+
+    for stt in container_stts:
+        if stt not in by_stt:
+            continue
+        is_t1, row = by_stt[stt]
+        label = default_labels.get(stt, row[1].strip())
+        cl_vals = _split_csv_items(row[2])
+        bl_vals = _split_csv_items(row[3])
+        if stt == "8":
+            if len(cl_vals) == 1:
+                cl_vals = [_normalize_container_type_short(cl_vals[0])] * n_conts
+            if len(bl_vals) == 1:
+                bl_vals = [_normalize_container_type_short(bl_vals[0])] * n_conts
+        if len(cl_vals) != n_conts or len(bl_vals) != n_conts:
+            # Cannot cleanly align 1-to-1 with containers -> keep original row
+            continue
+        verdict_raw = row[4] if len(row) > 4 else ("ĐÚNG" if is_t1 else "SAI")
+        parsed_items[stt] = (is_t1, label, cl_vals, bl_vals, verdict_raw)
+
+    if "6" not in parsed_items:
+        return t1_rows, t2_rows
+
+    expanded_t1: List[List[str]] = []
+    expanded_t2: List[List[str]] = []
+    for i in range(n_conts):
+        cont_no = cl_conts[i].upper()
+        for stt in container_stts:
+            if stt not in parsed_items:
+                continue
+            is_t1, label, cl_vals, bl_vals, verdict_raw = parsed_items[stt]
+            cl_v = cl_vals[i]
+            bl_v = bl_vals[i]
+            row_label = f"{label} - {cont_no}"
+            if is_t1 or _values_match_for_item(stt, cl_v, bl_v):
+                expanded_t1.append([stt, row_label, cl_v, bl_v, "ĐÚNG"])
+            else:
+                is_missing = "N/A" in cl_v.upper() or "N/A" in bl_v.upper() or "KHÔNG TÌM THẤY" in verdict_raw.upper()
+                v_out = "KHÔNG TÌM THẤY" if is_missing else "SAI"
+                detail = (
+                    f"Container {cont_no}: thiếu dữ liệu ở một trong hai chứng từ."
+                    if is_missing
+                    else f"Container {cont_no}: Check List ({cl_v}) khác BL ({bl_v})."
+                )
+                expanded_t2.append([stt, row_label, cl_v, bl_v, v_out, detail])
+
+    new_t1: List[List[str]] = []
+    inserted_t1 = False
+    for r in t1_rows:
+        stt = str(r[0]).strip()
+        if stt in parsed_items:
+            if not inserted_t1:
+                new_t1.extend(expanded_t1)
+                inserted_t1 = True
+        else:
+            new_t1.append(r)
+    if not inserted_t1 and expanded_t1:
+        new_t1.extend(expanded_t1)
+
+    new_t2: List[List[str]] = []
+    inserted_t2 = False
+    for r in t2_rows:
+        stt = str(r[0]).strip()
+        if stt in parsed_items:
+            if not inserted_t2:
+                new_t2.extend(expanded_t2)
+                inserted_t2 = True
+        else:
+            new_t2.append(r)
+    if not inserted_t2 and expanded_t2:
+        new_t2.extend(expanded_t2)
+
+    return new_t1, new_t2
+
+
 def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối chiếu") -> bytes:
     """Generate Excel binary bytes containing 2 sheets:
     1. Điểm đúng
     2. Điểm sai & Không tìm thấy
     """
     t1_rows, t1_summary, t2_rows, t2_summary = parse_compare_tables(md_content)
+    t1_rows, t2_rows = _expand_container_rows_for_excel(t1_rows, t2_rows)
 
     wb = Workbook()
 
@@ -329,7 +481,7 @@ def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối
         ws1.cell(row=curr_row, column=c).border = thick_bottom_border
 
     # Adjust column widths for Sheet 1
-    col_widths1 = {1: 8, 2: 30, 3: 45, 4: 45, 5: 18}
+    col_widths1 = {1: 8, 2: 34, 3: 45, 4: 45, 5: 18}
     for col_idx, width in col_widths1.items():
         ws1.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -423,7 +575,7 @@ def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối
     for c in range(1, 7):
         ws2.cell(row=curr_row, column=c).border = thick_bottom_border
 
-    col_widths2 = {1: 8, 2: 28, 3: 40, 4: 40, 5: 20, 6: 45}
+    col_widths2 = {1: 8, 2: 34, 3: 40, 4: 40, 5: 20, 6: 45}
     for col_idx, width in col_widths2.items():
         ws2.column_dimensions[get_column_letter(col_idx)].width = width
 

@@ -195,11 +195,6 @@ def _check_documents_readiness_sync(document_ids: list[str], mode: str) -> tuple
         doc = store.get_document(doc_id)
         task = store.get_task_status(doc_id)
 
-        if task and task.status == IngestionStatusEnum.FAILED:
-            fname = doc.filename if doc else doc_id
-            err = task.error_message or "Lỗi không xác định"
-            return "failed", f"Xử lý tài liệu '{fname}' thất bại: {err}"
-
         if mode == "business-compare":
             has_full = store.has_full_document(doc_id)
             if not has_full:
@@ -215,9 +210,18 @@ def _check_documents_readiness_sync(document_ids: list[str], mode: str) -> tuple
                         conn.close()
                 except Exception:
                     has_full = False
-            if not has_full:
-                all_ready = False
+            if has_full:
+                continue
+            if task and task.status == IngestionStatusEnum.FAILED:
+                fname = doc.filename if doc else doc_id
+                err = task.error_message or "Lỗi không xác định"
+                return "failed", f"Xử lý tài liệu '{fname}' thất bại: {err}"
+            all_ready = False
         else:
+            if task and task.status == IngestionStatusEnum.FAILED:
+                fname = doc.filename if doc else doc_id
+                err = task.error_message or "Lỗi không xác định"
+                return "failed", f"Xử lý tài liệu '{fname}' thất bại: {err}"
             if not task or task.status != IngestionStatusEnum.COMPLETED:
                 all_ready = False
 
@@ -400,6 +404,11 @@ async def query_sync(
         raw_answer = await llm.generate(
             messages=messages,
             temperature=temperature,
+            num_predict=(
+                4096
+                if request.skill_id == "business-compare"
+                else (2048 if request.skill_id == "policy-compliance" else 1024)
+            ),
             num_ctx=24576 if request.skill_id == "business-compare" else None,
         )
 
@@ -609,7 +618,7 @@ async def query_stream(request: ChatRequest):
                     num_predict=(
                         4096
                         if request.skill_id == "business-compare"
-                        else 1024
+                        else (2048 if request.skill_id == "policy-compliance" else 1024)
                     ),
                     num_ctx=(
                         24576
