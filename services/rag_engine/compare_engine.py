@@ -404,6 +404,22 @@ def extract_document_containers(full_text: str, is_checklist: bool = False) -> l
             ) or re.search(r"\b(?:cbm|m3|mtq|cu\.?\s*m\.?)\s*[:|]?\s*(\d[\d,.]*)", strict_block, re.I)
             cbm_raw = f"{c_m.group(1).rstrip('.')} CBM" if c_m else "N/A"
 
+            # Some carrier forms place the totals immediately above the sole container row.
+            if not is_checklist and (weight_raw == "N/A" or cbm_raw == "N/A"):
+                page_start = clean_text.rfind("=== TRANG ", 0, start)
+                page_end = clean_text.find("=== TRANG ", start)
+                page_text = clean_text[max(0, page_start):page_end if page_end >= 0 else len(clean_text)]
+                above = clean_text[max(0, start - 150):start]
+                totals = re.search(
+                    r"(?m)^\s*(\d[\d,.]*)\s*CBM\s*\n\s*(\d[\d,.]*)\s*KGS?\s*\n\s*$",
+                    above, re.I,
+                )
+                if totals and len(set(cont_re.findall(page_text))) == 1:
+                    if cbm_raw == "N/A":
+                        cbm_raw = f"{totals.group(1)} CBM"
+                    if weight_raw == "N/A":
+                        weight_raw = f"{totals.group(2)} KGS"
+
             # Fallback for tabular BL rows without inline units: '<pkgs> Carton(s) | <weight> | <cbm>'
             if weight_raw == "N/A" or cbm_raw == "N/A":
                 tbl_wc = re.search(
@@ -453,6 +469,14 @@ def extract_document_containers(full_text: str, is_checklist: bool = False) -> l
                 cand = s_m2.group(1).strip()
                 if not re.match(r"^(?:40HC|40HQ|20GP|40GP|40FT|FCL|LCL|CY|CFS|SEAL|CONT|S-TOTAL|G-TOTAL|DESCRIPTION|HAIPHONG|HANOI|DANANG|VIETNAM)\b", cand, re.I):
                     seal_no = cand
+
+        if seal_no == "N/A":
+            sized_row = re.search(
+                r"\b" + re.escape(c_no) + r"\s*/\s*(?:20|40|45)\s*'\s*/\s*([A-Z0-9-]{5,20})\s*/",
+                strict_block, re.I,
+            )
+            if sized_row:
+                seal_no = sized_row.group(1).upper()
 
         # 3. OCR shifted-row seal token on the line immediately above the container number (e.g. 'Particulars | TSC0471012\nCAAU6944630 | 40HC...')
         if seal_no == "N/A" and start > 0:
@@ -1007,6 +1031,12 @@ def extract_consignee_comparison(
         # Ignore formatting only; preserve all letters and digits.
         return re.sub(r"[^A-Z0-9]", "", clean_value(value).upper())
 
+    def normalize_with_telephone(value: str) -> tuple[str, tuple[str, ...]]:
+        # Carrier attachment pages may move the phone number after the address.
+        phones = re.findall(r"\bTEL(?:EPHONE)?\s*[:.]?\s*\+?\d[\d ()-]*", value, re.I)
+        without_phones = re.sub(r"\bTEL(?:EPHONE)?\s*[:.]?\s*\+?\d[\d ()-]*", " ", value, flags=re.I)
+        return normalize(without_phones), tuple(sorted(normalize(phone) for phone in phones))
+
     # 1. Checklist: 2D structured field first, with raw-block superset guard (in case 2D box clipped right edge).
     cl_value = clean_value(cl_data.get_value("consignee")) if cl_data else ""
     cl_match = re.search(
@@ -1104,11 +1134,11 @@ def extract_consignee_comparison(
             "Chưa trích được đầy đủ block CONSIGNEE để đối chiếu. "
             "Không được suy ra tài liệu gốc thiếu thông tin."
         )
-    elif normalize(cl_value) == normalize(bl_value):
+    elif normalize_with_telephone(cl_value) == normalize_with_telephone(bl_value):
         status = "ĐÚNG"
         detail = (
             "Toàn bộ CONSIGNEE khớp sau chuẩn hóa "
-            "khoảng trắng, xuống dòng và dấu câu."
+            "khoảng trắng, xuống dòng, dấu câu và vị trí số điện thoại."
         )
     else:
         status = "SAI"
@@ -1136,7 +1166,33 @@ def extract_shipper_comparison(
     bl_data: Optional[ShippingDocumentData] = None,
 ) -> dict[str, Any] | None:
     """Dynamically extract and reconcile Shipper information between BL Check List and BL."""
-    cl_shipper = cl_data.get_value("shipper") if cl_data else ""
+    invoice_shippers: list[str] = []
+    in_invoice = False
+    for line in checklist_text.splitlines():
+        if re.match(r"^\s*(?:===\s*TRANG\b|B/?L\s+CHECK\s*LIST\b)", line, re.I):
+            in_invoice = False
+        elif re.match(r"^\s*INVOICE\s*NO\.?\s*(?:\([^)]*\))?", line, re.I):
+            in_invoice = True
+        elif in_invoice:
+            match = re.match(r"^\s*SHIPPER\s*:\s*\|?\s*([^\n|]+)", line, re.I)
+            if match:
+                val = re.split(
+                    r"\b(?:INTER\s+COMPANY\s+AMOUNT|TOTAL\s+AMOUNT|INCOTERMS|REQUEST\s+NO)\b",
+                    match.group(1), maxsplit=1, flags=re.I,
+                )[0].strip()
+                if val:
+                    invoice_shippers.append(val)
+                in_invoice = False
+
+    unique_invoice_shippers = {
+        re.sub(r"[^A-Z0-9]", "", value.upper()) for value in invoice_shippers
+    }
+    conflicting_invoice_shippers = len(unique_invoice_shippers) > 1
+    cl_shipper = (
+        " / ".join(dict.fromkeys(invoice_shippers))
+        if conflicting_invoice_shippers else invoice_shippers[0] if invoice_shippers
+        else cl_data.get_value("shipper") if cl_data else ""
+    )
     if not cl_shipper:
         # 1. BL Check List: Prioritize invoice-level 'SHIPPER: BIVN' in raw text (skip 'SHIPPER: BIL' top header
         #    and never take 'INTER COMPANY AMOUNT' / 'TOTAL AMOUNT' / 'INCOTERMS').
@@ -1157,7 +1213,7 @@ def extract_shipper_comparison(
             if parts:
                 cl_shipper = parts[0]
 
-    if cl_shipper.upper().startswith("BIVN"):
+    if not conflicting_invoice_shippers and re.match(r"^BIVN\b", cl_shipper, re.I):
         cl_disp = "BIVN (BROTHER INDUSTRIES (VIETNAM) LTD.)"
     else:
         cl_disp = cl_shipper
@@ -1198,7 +1254,10 @@ def extract_shipper_comparison(
     cl_final = cl_disp if cl_disp else "Không tìm thấy trên Check List"
     bl_final = bl_shipper if bl_shipper else "Không tìm thấy trên BL"
 
-    if not cl_shipper or not bl_shipper:
+    if conflicting_invoice_shippers:
+        is_ok = False
+        verdict = "**KHÔNG HIỂU** (Bảng 2)"
+    elif not cl_shipper or not bl_shipper:
         verdict = "**KHÔNG TÌM THẤY** (Bảng 2)"
     elif is_ok:
         verdict = "**ĐÚNG** (Bảng 1)"
@@ -2115,13 +2174,21 @@ def extract_port_of_loading_comparison(
         flags=re.IGNORECASE,
     )
 
+    legal_clause_pattern = re.compile(
+        r"\b(?:whichever\s+is\s+applicable|terms\s+and\s+conditions|in\s+witness\s+whereof|"
+        r"accepting\s+this\s+bill|the\s+merchant)\b",
+        flags=re.IGNORECASE,
+    )
+
     def valid_candidate(value: str) -> bool:
         value = clean(value)
 
         return (
             is_usable(value)
+            and len(value) <= 80
             and not field_start.match(value)
             and not route_pattern.search(value)
+            and not legal_clause_pattern.search(value)
         )
 
     def extract_values(text: str, label: str) -> list[str]:
@@ -2533,7 +2600,9 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
     if shipper_res:
         lines.append(
             f"- Hạng mục 1 (`SHIPPER`): BL Check List = `{shipper_res['cl_shipper']}` | "
-            f"BL = `{shipper_res['bl_shipper']}` => Kết quả: {shipper_res['verdict']}."
+            f"BL = `{shipper_res['bl_shipper']}` => Kết quả: {shipper_res['verdict']}. "
+            "Chỉ dẫn trình bày: Giữ nguyên giá trị và kết quả đối chiếu bằng code; "
+            "không dùng SHIPPER ở tiêu đề Check List thay cho SHIPPER dưới invoice."
         )
         # Add only business-approved equivalent BL field labels here.
     
@@ -2748,11 +2817,20 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
             f"- Hạng mục 6 (`CONTAINER NO.`): BL Check List = `{cl_cont_nos}` | BL = `{bl_cont_nos}` => "
             f"Kết quả: **{'ĐÚNG' if all_no_ok else 'SAI'}** ({'Bảng 1' if all_no_ok else 'Bảng 2'})."
         )
+        seals_known = all(c["seal_no"] != "N/A" for c in cl_conts + bl_conts)
+        seal_verdict = (
+            "**KHÔNG HIỂU** (Bảng 2)" if not seals_known
+            else "**ĐÚNG** (Bảng 1)" if all_seal_ok else "**SAI** (Bảng 2)"
+        )
         lines.append(
             f"- Hạng mục 7 (`SEAL NO.`): BL Check List = `{cl_seals}` | BL = `{bl_seals}` => "
-            f"Kết quả: **{'ĐÚNG' if all_seal_ok else 'SAI'}** ({'Bảng 1' if all_seal_ok else 'Bảng 2'})."
+            f"Kết quả: {seal_verdict}."
         )
-        v_8 = "**ĐÚNG** (Bảng 1)" if all_type_ok else "**SAI** (Bảng 2)"
+        types_known = all(c["type"] != "N/A" for c in cl_conts + bl_conts)
+        v_8 = (
+            "**KHÔNG HIỂU** (Bảng 2)" if not types_known
+            else "**ĐÚNG** (Bảng 1)" if all_type_ok else "**SAI** (Bảng 2)"
+        )
         lines.append(
             f"- Hạng mục 8 (`CONTAINER TYPE` - 1 dòng): BL Check List = `{cl_disp_8}` | "
             f"BL = `{bl_disp_8}` => Kết quả: {v_8}."
@@ -2797,7 +2875,10 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
                 f"Theo từng container trên BL = `{bl_desc_str}` => Kết quả bắt buộc: {verdict_13}."
             )
 
-        v_19 = "**ĐÚNG** (Bảng 1)" if all_no_ok else "**SAI** (Bảng 2)"
+        v_19 = (
+            "**KHÔNG HIỂU** (Bảng 2)" if not types_known and all_no_ok
+            else "**ĐÚNG** (Bảng 1)" if all_no_ok and all_type_ok else "**SAI** (Bảng 2)"
+        )
         lines.append(
             f"- Hạng mục 19 (`Tổng số container + loại container`): BL Check List = `{len(cl_conts)} ({cl_cont_nos}) / {cl_disp_8}` | "
             f"BL = `{len(bl_conts)} ({bl_cont_nos}) / {bl_disp_8}` => Kết quả: {v_19}."
@@ -2894,6 +2975,8 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
                     bl_podeliv = cand
                     break
 
+    cl_to = " ".join(cl_to.split())
+    bl_podeliv = " ".join(bl_podeliv.split())
     if cl_to:
         if not bl_podeliv:
             lines.append(

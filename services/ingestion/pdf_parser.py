@@ -231,7 +231,7 @@ _INVOICE_NO_RE = re.compile(
 
 # Standard BL / Shipping Form Box Labels used as spatial anchors when vector boxes are incomplete
 _BL_LABEL_ANCHORS: list[tuple[str, re.Pattern[str]]] = [
-    ("1. Shipper", re.compile(r"^(?:1\.?\s*)?Shipper\b(?!\s*['’]s\s*ref)", re.I)),
+    ("1. Shipper", re.compile(r"^(?:1\.?\s*)?Shipper\b(?!\s*['’]s\b)", re.I)),
     ("2. Consignee", re.compile(r"^(?:2\.?\s*)?Consignee\b", re.I)),
     ("3. Notify Party", re.compile(r"^(?:3\.?\s*)?Notify\s*Part(?:y|ies)(?:\s*\(\s*1\s*\))?(?!\s*(?:2|\(\s*2\s*\)))", re.I)),
     (
@@ -239,6 +239,7 @@ _BL_LABEL_ANCHORS: list[tuple[str, re.Pattern[str]]] = [
         re.compile(r"^(?:Also\s+Notify(?:\s*Party)?(?:\s*[-–]?\s*routing\s*&\s*Instructions)?|Notify\s+Part(?:y|ies)\s*(?:2|\(\s*2\s*\))|…?\s*CONTINUED\s+FROM\s+NOTIFY\s+PARTIES)", re.I),
     ),
     ("Booking No.", re.compile(r"^(?:Booking\s+Ref\.?|Booking\s+No\.?)\b", re.I)),
+    ("Document No.", re.compile(r"^Document\s+No\.?\b", re.I)),
     (
         "Sea Waybill / B/L No.",
         re.compile(
@@ -367,6 +368,104 @@ class VisualLine:
                 parts.append(w.text)
             prev_x1 = max(prev_x1, w.x1)
         return " ".join(parts).strip()
+
+
+def _outlined_form_label_lines(
+    page: Any,
+    file_path: str,
+    page_num: int,
+    total_pages: int,
+) -> list[VisualLine]:
+    """Recover outlined form labels while retaining the PDF's native text values."""
+    drawings = page.get_drawings()
+    small_filled = sum(
+        1 for drawing in drawings
+        if drawing["type"] == "f"
+        and drawing["rect"].width < 20
+        and drawing["rect"].height < 20
+    )
+    if small_filled < 500:
+        return []
+
+    ocr_words, _ = _extract_scanned_page_words_and_text(page, page_num, total_pages, file_path)
+    if not ocr_words:
+        logger.warning("Could not recover outlined form labels on PDF page %d", page_num)
+        return []
+
+    # Numbered captions are distinguishable from the native values and legal prose.
+    labels = (
+        ("Shipper", "Shipper"),
+        ("Consignee", "Consignee"),
+        ("NotifyParty", "Notify Party"),
+        ("AlsoNotifyParty", "Also Notify Party"),
+        ("DocumentNo", "Document No"),
+        ("ExportReferences", "Export References"),
+        ("ForwardingAgent", "Forwarding Agent"),
+        ("PointandCountryofOrigin", "Point and Country of Origin"),
+        ("Precarriageby", "Pre-Carriage by"),
+        ("PlaceofReceipt", "Place of Receipt"),
+        ("OceanVessel", "Ocean Vessel"),
+        ("PortofLoading", "Port of Loading"),
+        ("PortofDischarge", "Port of Discharge"),
+        ("PlaceofDelivery", "Place of Delivery"),
+    )
+
+    def normalized_caption(word: WordBox) -> str:
+        match = re.match(r"^\s*\(\s*\d+\s*\)\s*(.*)", word.text)
+        return re.sub(r"[^a-z]", "", match.group(1).lower()) if match else ""
+
+    captions = [normalized_caption(word) for word in ocr_words]
+    loading = next(
+        (word for word, caption in zip(ocr_words, captions) if caption.startswith("portofloading")),
+        None,
+    )
+    if loading and not all(
+        any(caption.startswith(label) for caption in captions)
+        for label in ("portofdischarge", "placeofdelivery")
+    ):
+        cargo_top = min(
+            (word.y0 for word, caption in zip(ocr_words, captions)
+             if word.y0 > loading.y1 and caption.startswith("containerno")),
+            default=None,
+        )
+        right_column = min(
+            (word.x0 for word in ocr_words
+             if page.rect.width * 0.5 < word.x0 < page.rect.width * 0.7
+             and word.y0 < loading.y0),
+            default=None,
+        )
+        if cargo_top is not None and right_column is not None:
+            import fitz
+
+            clip = fitz.Rect(0, loading.y1 + 3, right_column - 5, cargo_top - 6)
+            if not clip.is_empty and 10 <= clip.height <= page.rect.height * 0.15:
+                route_words, _ = _extract_scanned_page_words_and_text(
+                    page, page_num, total_pages, file_path,
+                    clip=clip, dpi=250, allow_fallback=False,
+                )
+                ocr_words.extend(
+                    word for word in route_words
+                    if normalized_caption(word).startswith(("portofdischarge", "placeofdelivery"))
+                    and not any(
+                        normalized_caption(existing) == normalized_caption(word)
+                        and abs(existing.y0 - word.y0) < 10
+                        for existing in ocr_words
+                    )
+                )
+
+    lines: list[VisualLine] = []
+    for word in ocr_words:
+        normalized = normalized_caption(word)
+        for prefix, label in labels:
+            if normalized.startswith(prefix.lower()):
+                anchor = WordBox(word.x0, word.y0, word.x1, word.y1, label)
+                lines.append(VisualLine(anchor.y0, anchor.y1, [anchor]))
+                break
+    if lines:
+        logger.info("Recovered %d outlined form labels on PDF page %d", len(lines), page_num)
+    else:
+        logger.warning("OCR found no recognized outlined form labels on PDF page %d", page_num)
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +671,10 @@ def _extract_single_page(
     is_shipping_doc = _is_shipping_or_form_page(full_plain_probe)
 
     if is_shipping_doc:
+        anchor_lines = (
+            _outlined_form_label_lines(page, file_path, page_num, total_pages)
+            if not is_ocr_words else []
+        )
         body_text = _reconstruct_shipping_or_form_page(
             page=page,
             words=words,
@@ -580,6 +683,7 @@ def _extract_single_page(
             page_height=page_height,
             page_num=page_num,
             doc_data=doc_data,
+            extra_anchor_lines=anchor_lines,
         )
         body_text = _append_shipping_structured_summary(body_text, page_num)
         if doc_data is not None:
@@ -678,6 +782,7 @@ def _reconstruct_shipping_or_form_page(
     page_height: float,
     page_num: int = 1,
     doc_data: Optional[ShippingDocumentData] = None,
+    extra_anchor_lines: Optional[list[VisualLine]] = None,
 ) -> str:
     """Reconstruct a shipping/form page by combining:
     1. Spatial Box Extraction for form fields (Shipper, Consignee, Ports, Booking/BL No, Dates)
@@ -689,7 +794,7 @@ def _reconstruct_shipping_or_form_page(
     boxes_meta: list[dict[str, Any]] = []
     boxed_fields = _extract_bl_anchor_boxes(
         words,
-        visual_lines,
+        sorted(visual_lines + (extra_anchor_lines or []), key=lambda line: line.y0),
         page,
         page_width,
         page_height,
@@ -801,17 +906,26 @@ def _extract_bl_anchor_boxes(
     # Find horizontal and vertical grid lines from PDF vector drawings
     h_lines, v_lines = _extract_grid_lines_from_drawings(page, page_width, page_height)
 
+    _legal_prose_anchor_re = re.compile(
+        r"\b(?:whichever\s+is\s+applicable|terms\s+and\s+conditions|in\s+witness\s+whereof|"
+        r"merchant\s+surrenders|sole\s+discretion\s+of\s+the\s+carrier|expressly\s+accepts)\b",
+        re.I,
+    )
+
     # Locate label anchors from visual lines (splitting each visual line by wide column gaps)
     anchors: list[dict[str, Any]] = []
     for vl in visual_lines:
         segments = _split_visual_line_into_segments(vl, gap_threshold=14.0)
         for seg_words in segments:
             seg_text = " ".join(w.text for w in seg_words).strip()
-            if not seg_text:
+            if not seg_text or _legal_prose_anchor_re.search(seg_text):
                 continue
             for canonical_label, pattern in _BL_LABEL_ANCHORS:
                 m = pattern.search(seg_text)
                 if m:
+                    # Guard short checklist labels ('To', 'From') against matching prose sentences
+                    if canonical_label in ("To (Request)", "From (Request)") and len(seg_text.split()) > 3:
+                        continue
                     seg_x0 = min(w.x0 for w in seg_words)
                     seg_y0 = min(w.y0 for w in seg_words)
                     seg_x1 = max(w.x1 for w in seg_words)
@@ -1025,7 +1139,9 @@ def _extract_bl_anchor_boxes(
                 cleaned_lines = [inline_val]
             elif anc["label"] == "1. Shipper" and re.match(r"^(?:BIVN|BIL)\b", inline_val.strip(), re.I):
                 cleaned_lines = [inline_val.strip()]
-            elif not is_party_box or not cleaned_lines:
+            elif (not is_party_box or not cleaned_lines) and not any(
+                inline_val.lower() in line.lower() for line in cleaned_lines
+            ):
                 cleaned_lines.insert(0, inline_val)
 
         if anc["label"] == "Sea Waybill / B/L No." and cleaned_lines:
@@ -1969,16 +2085,20 @@ def _extract_scanned_page_words_and_text(
     page_num: int,
     total_pages: int,
     file_path: str,
+    *,
+    clip: Optional[Any] = None,
+    dpi: int = 150,
+    allow_fallback: bool = True,
 ) -> tuple[list[WordBox], str]:
     """Extract 2D scaled WordBoxes (via RapidOCR) or fallback text (Tesseract / Ollama Vision)."""
     png_bytes: Optional[bytes] = None
-    rect = page.rect
+    rect = clip if clip is not None else page.rect
     page_w = float(rect.width or 600.0)
     page_h = float(rect.height or 800.0)
     pix_w = page_w
     pix_h = page_h
     try:
-        pix = page.get_pixmap(dpi=150, alpha=False)
+        pix = page.get_pixmap(dpi=dpi, alpha=False, clip=clip)
         try:
             pix_w = float(pix.width or 1.0)
             pix_h = float(pix.height or 1.0)
@@ -2004,12 +2124,12 @@ def _extract_scanned_page_words_and_text(
                     norm_txt = _normalize_text(str(text_val)).strip()
                     if not norm_txt:
                         continue
-                    xs = [float(pt[0]) * scale_x for pt in box]
-                    ys = [float(pt[1]) * scale_y for pt in box]
+                    xs = [rect.x0 + float(pt[0]) * scale_x for pt in box]
+                    ys = [rect.y0 + float(pt[1]) * scale_y for pt in box]
                     ocr_words.append(
                         WordBox(min(xs), min(ys), max(xs), max(ys), norm_txt)
                     )
-                if sum(len(w.text) for w in ocr_words) >= 30:
+                if sum(len(w.text) for w in ocr_words) >= (30 if allow_fallback else 1):
                     logger.info(
                         "Extracted scanned page %d of %s via RapidOCR (%d 2D word boxes)",
                         page_num,
@@ -2026,6 +2146,10 @@ def _extract_scanned_page_words_and_text(
                 page_num,
                 str(e),
             )
+
+        if not allow_fallback:
+            logger.warning("RapidOCR found no text in the cropped region on page %d", page_num)
+            return [], ""
 
         # 2. Try pytesseract if installed
         try:
