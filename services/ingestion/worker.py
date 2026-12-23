@@ -48,7 +48,7 @@ from shared.messaging import (
     publish_status_event,
 )
 from shared.models import DocumentType, IngestionStatusEnum
-from shared.sqlite_db import delete_document_from_sqlite, save_document_full_and_chunks
+from shared.sqlite_db import delete_document_from_sqlite
 from shared.state_store import StateStore, get_state_store
 
 from chunker import chunk_document_pages
@@ -265,7 +265,7 @@ class IngestionWorker:
             raise DocumentCancelledError(document_id)
 
     async def _cleanup_partial_artifacts(self, document_id: str) -> None:
-        """Remove partial Qdrant points and SQLite rows on failure or cancellation."""
+        """Remove partial Qdrant points and legacy SQLite rows on failure or cancellation."""
         try:
             client = self._get_qdrant_client()
             settings = get_settings()
@@ -384,16 +384,6 @@ class IngestionWorker:
                 filename=job.filename,
                 chunks=chunks,
                 embedding_model=settings.ollama_embed_model,
-            )
-            await asyncio.to_thread(
-                save_document_full_and_chunks,
-                document_id=job.document_id,
-                filename=job.filename,
-                full_text=full_text,
-                page_count=len(text_pages),
-                file_size_bytes=actual_size,
-                file_type=job.file_type.value,
-                chunks=chunks,
             )
             await asyncio.to_thread(
                 store.update_progress,
