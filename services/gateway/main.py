@@ -15,22 +15,41 @@ import uuid
 import codecs
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Annotated
 
 from pydantic import BaseModel
 import httpx
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from shared.config import Settings, get_settings
+from shared.file_validation import (
+    compute_file_hash,
+    get_upload_dir,
+    validate_file_extension,
+    validate_magic_bytes,
+)
 from shared.logging_config import RequestLoggingMiddleware, setup_logging
+from shared.messaging import (
+    DocumentStatusEvent,
+    IngestJobMessage,
+    check_rabbitmq_health,
+    get_rabbitmq_connection,
+    publish_ingest_job,
+    publish_status_event,
+    subscribe_status_events,
+)
 from shared.models import (
     ChatRequest,
     ChatResponse,
     DocumentListResponse,
+    DocumentUploadResponse,
+    IngestionStatusEnum,
     Skill,
     SkillCreateRequest,
     SkillUpdateRequest,
@@ -49,6 +68,7 @@ from shared.security import (
     get_current_user,
     detect_prompt_injection,
 )
+from shared.state_store import get_state_store
 from shared import skills_repo
 
 from fastapi import Query
@@ -62,12 +82,71 @@ from shared.admin_schemas import RestoreConversationRequest
 setup_logging("gateway", os.environ.get("LOG_LEVEL", "INFO"))
 logger = logging.getLogger(__name__)
 
+_mq_connection = None
+_mq_sub_channel = None
+_mq_sub_tag: str | None = None
+_mq_sub_task: asyncio.Task | None = None
+_mq_stopping = False
+
+
+async def _on_mq_status_event(event: DocumentStatusEvent) -> None:
+    """Forward RabbitMQ `rag.events` status notifications to local SSE subscribers."""
+    await document_broadcaster.broadcast(event.model_dump())
+
+
+async def _start_mq_subscriber() -> None:
+    """Connect to RabbitMQ and subscribe to document.status.* events with retry backoff."""
+    global _mq_connection, _mq_sub_channel, _mq_sub_tag
+    backoff = 2.0
+    while not _mq_stopping:
+        try:
+            _mq_connection = await get_rabbitmq_connection()
+            _mq_sub_channel, _mq_sub_tag = await subscribe_status_events(
+                _on_mq_status_event,
+                connection=_mq_connection,
+            )
+            logger.info("Gateway subscribed to RabbitMQ rag.events (document.status.*)")
+            return
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.warning("Gateway RabbitMQ subscriber pending (%s). Retrying in %.1fs...", exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 1.5, 15.0)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global _mq_stopping, _mq_sub_task
     settings = get_settings()
+    try:
+        await asyncio.to_thread(get_state_store().init_db)
+    except Exception as exc:
+        logger.warning("Gateway StateStore init_db notice: %s", exc)
+
+    _mq_stopping = False
+    _mq_sub_task = asyncio.create_task(_start_mq_subscriber())
     logger.info("Gateway started. CORS origins: %s", settings.cors_origins_list)
     yield
+    _mq_stopping = True
+    if _mq_sub_task and not _mq_sub_task.done():
+        _mq_sub_task.cancel()
+        try:
+            await _mq_sub_task
+        except asyncio.CancelledError:
+            pass
+    try:
+        if _mq_sub_channel and not _mq_sub_channel.is_closed:
+            if _mq_sub_tag:
+                await _mq_sub_channel.basic_cancel(_mq_sub_tag)
+            await _mq_sub_channel.close()
+    except Exception:
+        pass
+    try:
+        if _mq_connection and not _mq_connection.is_closed:
+            await _mq_connection.close()
+    except Exception:
+        pass
 
 
 app = FastAPI(
@@ -957,39 +1036,147 @@ async def document_events_stream(request: Request):
     )
 
 
+def _find_reusable_document(store, content_hash: str, ext: str):
+    """Check if an identical non-failed document already exists and is reusable."""
+    existing = store.get_document_by_hash(content_hash)
+    if not existing or existing.status == IngestionStatusEnum.FAILED:
+        return None
+    if existing.status in (IngestionStatusEnum.PENDING, IngestionStatusEnum.PROCESSING):
+        return existing
+    if not store.has_full_document(existing.document_id):
+        return None
+    if ext.lower() == ".pdf":
+        try:
+            docs = store.get_full_documents([existing.document_id])
+            if docs:
+                txt = docs[0].get("full_text") or ""
+                pages = docs[0].get("page_count") or 1
+                if pages > 1 and len(txt.strip()) < 500:
+                    return None
+        except Exception:
+            pass
+    return existing
+
+
 @app.post("/api/v1/documents/upload", dependencies=[Depends(get_current_user)])
 async def upload_document(file: UploadFile = File(...)):
-    """Upload a document for ingestion."""
+    """Validate, claim, write to Claim-Check volume, and enqueue document to RabbitMQ."""
     settings = get_settings()
-    client = await _get_client()
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No filename provided.")
+
+    doc_type = validate_file_extension(file.filename)
+    content = await file.read()
+
+    if len(content) > settings.max_upload_size_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"File too large. Maximum size: {settings.max_upload_size_mb}MB.",
+        )
+    if len(content) == 0:
+        raise HTTPException(status_code=400, detail="Empty file uploaded.")
+
+    ext = Path(file.filename).suffix.lower()
+    if not validate_magic_bytes(content, ext):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File content does not match its extension. Possible file type mismatch.",
+        )
+
+    content_hash = compute_file_hash(content)
+    store = get_state_store()
 
     try:
-        # Read file content and forward to ingestion service
-        content = await file.read()
-        files = {
-            "file": (
+        existing = await asyncio.to_thread(_find_reusable_document, store, content_hash, ext)
+        if existing:
+            logger.info(
+                "Duplicate upload '%s' -> reuse document %s (status=%s)",
                 file.filename,
-                content,
-                file.content_type or "application/octet-stream",
+                existing.document_id,
+                existing.status.value,
             )
-        }
-        response = await client.post(
-            f"{settings.ingestion_service_url}/ingest/upload",
-            files=files,
+            return DocumentUploadResponse(
+                document_id=existing.document_id,
+                filename=existing.filename,
+                status=existing.status,
+                message="Document already exists and was reused.",
+            )
+
+        document_id = str(uuid.uuid4())
+        safe_filename = f"{document_id}{ext}"
+        file_path = get_upload_dir() / safe_filename
+        await asyncio.to_thread(file_path.write_bytes, content)
+
+        doc_info, is_new = await asyncio.to_thread(
+            store.claim_document,
+            document_id=document_id,
+            filename=file.filename,
+            doc_type=doc_type.value,
+            file_size_bytes=len(content),
+            content_hash=content_hash,
+            status=IngestionStatusEnum.PENDING.value,
         )
-        response.raise_for_status()
-        return response.json()
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="Ingestion service unavailable.")
-    except httpx.HTTPStatusError as e:
-        # Forward the downstream error status and message
+        if not is_new:
+            await asyncio.to_thread(file_path.unlink, missing_ok=True)
+            return DocumentUploadResponse(
+                document_id=doc_info.document_id,
+                filename=doc_info.filename,
+                status=doc_info.status,
+                message="Concurrent duplicate upload reused.",
+            )
+
+        job = IngestJobMessage(
+            job_id=str(uuid.uuid4()),
+            document_id=document_id,
+            filename=file.filename,
+            safe_filename=safe_filename,
+            file_type=doc_type,
+            file_size_bytes=len(content),
+            content_hash=content_hash,
+            source="upload",
+            priority=9,
+            retry_count=0,
+            enqueued_at=datetime.now(timezone.utc).isoformat(),
+        )
         try:
-            detail = e.response.json().get("detail", "Upload failed.")
-        except Exception:
-            detail = "Upload failed."
-        raise HTTPException(status_code=e.response.status_code, detail=detail)
+            await publish_ingest_job(job, connection=_mq_connection)
+        except Exception as mq_err:
+            logger.error("Failed to publish upload job %s to RabbitMQ: %s", document_id, mq_err)
+            await asyncio.to_thread(store.delete_document, document_id)
+            await asyncio.to_thread(file_path.unlink, missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Message broker unavailable. Please retry upload.",
+            )
+
+        try:
+            await publish_status_event(
+                DocumentStatusEvent(
+                    document_id=document_id,
+                    filename=file.filename,
+                    status="pending",
+                    stage="queued",
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                ),
+                connection=_mq_connection,
+            )
+        except Exception as evt_err:
+            logger.debug("Best-effort pending event publish notice: %s", evt_err)
+
+        resp = DocumentUploadResponse(
+            document_id=document_id,
+            filename=file.filename,
+            status=IngestionStatusEnum.PENDING,
+            message="Document received and queued for processing.",
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content=resp.model_dump(mode="json"),
+        )
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error("Document upload error: %s", str(e))
+        logger.error("Document upload error: %s", str(e), exc_info=True)
         raise HTTPException(status_code=500, detail="An error occurred.")
 
 
@@ -999,18 +1186,10 @@ async def upload_document(file: UploadFile = File(...)):
     dependencies=[Depends(get_current_user)],
 )
 async def list_documents():
-    """List all indexed documents."""
-    settings = get_settings()
-    client = await _get_client()
-
+    """List all indexed documents directly from persistent StateStore."""
     try:
-        response = await client.get(
-            f"{settings.ingestion_service_url}/ingest/documents"
-        )
-        response.raise_for_status()
-        return response.json()
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="Ingestion service unavailable.")
+        docs = await asyncio.to_thread(get_state_store().list_documents)
+        return DocumentListResponse(documents=docs, total=len(docs))
     except Exception as e:
         logger.error("List documents error: %s", str(e))
         raise HTTPException(status_code=500, detail="An error occurred.")
@@ -1036,7 +1215,7 @@ async def delete_document(document_id: str):
         except Exception:
             detail = "Delete failed."
         raise HTTPException(status_code=e.response.status_code, detail=detail)
-    except Exception as e:
+    except Exception:
         raise HTTPException(status_code=500, detail="An error occurred.")
 
 
@@ -1045,20 +1224,14 @@ async def delete_document(document_id: str):
     dependencies=[Depends(get_current_user)],
 )
 async def get_document_status(document_id: str):
-    """Get the ingestion status of a document."""
-    settings = get_settings()
-    client = await _get_client()
-
+    """Get the ingestion status of a document directly from persistent StateStore."""
     try:
-        response = await client.get(
-            f"{settings.ingestion_service_url}/ingest/documents/{document_id}/status"
-        )
-        response.raise_for_status()
-        return response.json()
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="Ingestion service unavailable.")
-    except httpx.HTTPStatusError as e:
-        raise HTTPException(status_code=e.response.status_code, detail="Document status not found.")
+        task = await asyncio.to_thread(get_state_store().get_task_status, document_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Document status not found.")
+        return task
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("Get document status error: %s", str(e))
         raise HTTPException(status_code=500, detail="An error occurred.")
@@ -1287,6 +1460,16 @@ async def health_check():
             services.append(
                 ServiceHealth(service=name, status="unhealthy", details="unreachable")
             )
+
+    # Check RabbitMQ connectivity
+    mq_ok = await check_rabbitmq_health(_mq_connection)
+    services.append(
+        ServiceHealth(
+            service="rabbitmq",
+            status="healthy" if mq_ok else "unhealthy",
+            details="connected" if mq_ok else "unreachable",
+        )
+    )
 
     # Gateway is healthy if it can respond
     services.insert(

@@ -4,6 +4,10 @@ export interface DocumentStatusEventPayload {
   document_id: string;
   filename: string;
   status: "completed" | "failed" | "cancelled" | "processing" | "pending";
+  stage?: "queued" | "parsing" | "embedding" | "done" | "error";
+  text_ready?: boolean;
+  chunks_processed?: number;
+  total_chunks?: number;
   chunks_count?: number;
   error?: string | null;
 }
