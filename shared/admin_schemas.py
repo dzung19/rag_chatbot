@@ -29,6 +29,11 @@ class AdminDeletedConversation(BaseModel):
     message_count: int
 
 
+class AdminFeedbackStats(BaseModel):
+    likes: int
+    dislikes: int
+
+
 class RestoreConversationResponse(BaseModel):
     id: str
     owner_id: str

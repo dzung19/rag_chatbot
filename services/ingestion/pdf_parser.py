@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import gc
 import logging
 import os
+import platform
 import re
 import threading
 from typing import Any, Generator, Optional
@@ -37,9 +38,7 @@ import httpx
 try:
     from shared.shipping_schema import (
         BoundingBox,
-        ExtractedContainer,
         ExtractedField,
-        GrandTotalData,
         ShippingDocumentData,
         serialize_shipping_data_block,
     )
@@ -49,9 +48,7 @@ except ImportError:
     _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
     from shared.shipping_schema import (
         BoundingBox,
-        ExtractedContainer,
         ExtractedField,
-        GrandTotalData,
         ShippingDocumentData,
         serialize_shipping_data_block,
     )
@@ -91,7 +88,7 @@ def _release_ocr_memory() -> None:
 
     gc.collect()
 
-    if os.name != "nt":
+    if platform.system() != "Windows":
         try:
             ctypes.CDLL("libc.so.6").malloc_trim(0)
         except Exception:
@@ -116,7 +113,10 @@ def _is_garbled_native_text(native_text: str, *, log: bool = True) -> bool:
     )
     cmap_garble_tokens = [
         tok for tok in cmap_garble_tokens
-        if not re.match(r"^(?:[$+]\d[\d,.\-]*|\(\+?\d[\d,.\-]*\))$", tok)
+        if not re.match(
+            r"^(?:[$+]\d[\d,.\-]*|\(\+?\d[\d,.\-]*\)|\d{1,3}['’\"])$",
+            tok,
+        )
     ]
     if len(cmap_garble_tokens) >= 3:
         if log:
@@ -390,24 +390,39 @@ class VisualLine:
         return " ".join(parts).strip()
 
 
-def _outlined_form_label_lines(
-    page: Any,
-    file_path: str,
-    page_num: int,
-    total_pages: int,
-) -> list[VisualLine]:
+def _outlined_form_label_lines(page: Any, file_path: str, page_num: int) -> list[VisualLine]:
     """Recover outlined form labels while retaining the PDF's native text values."""
-    drawings = page.get_drawings()
+    drawings = page.get_drawings() or []
     small_filled = sum(
         1 for drawing in drawings
         if drawing["type"] == "f"
         and drawing["rect"].width < 20
         and drawing["rect"].height < 20
     )
-    if small_filled < 500:
+    native_text = _normalize_text(page.get_text("text", sort=True))
+    has_image_form = bool(page.get_images() or [])
+    core_native_labels = {
+        "shipper": r"\bShipper\b",
+        "consignee": r"\bConsignee\b",
+        "notify": r"\bNotify\s*Part(?:y|ies)\b",
+        "port_loading": r"\bPort\s*of\s*Loading\b",
+        "port_discharge": r"\bPort\s*of\s*Discharge\b",
+        "place_delivery": r"\bPlace\s*of\s*Delivery\b",
+    }
+    missing_core_labels = {
+        name
+        for name, pattern in core_native_labels.items()
+        if not re.search(pattern, native_text, re.I)
+    }
+    needs_label_ocr = small_filled >= 500 or (
+        has_image_form
+        and bool(missing_core_labels)
+        and _is_shipping_or_form_page(native_text)
+    )
+    if not needs_label_ocr:
         return []
 
-    ocr_words, _ = _extract_scanned_page_words_and_text(page, page_num, total_pages, file_path)
+    ocr_words, _ = _extract_scanned_page_words_and_text(page, page_num, file_path)
     if not ocr_words:
         logger.warning("Could not recover outlined form labels on PDF page %d", page_num)
         return []
@@ -429,10 +444,61 @@ def _outlined_form_label_lines(
         ("PortofDischarge", "Port of Discharge"),
         ("PlaceofDelivery", "Place of Delivery"),
     )
+    normalized_label_prefixes = tuple(
+        re.sub(r"[^a-z]", "", prefix.lower())
+        for prefix, _ in sorted(
+            labels,
+            key=lambda item: len(re.sub(r"[^a-z]", "", item[0].lower())),
+            reverse=True,
+        )
+    )
 
     def normalized_caption(word: WordBox) -> str:
         match = re.match(r"^\s*\(\s*\d+\s*\)\s*(.*)", word.text)
-        return re.sub(r"[^a-z]", "", match.group(1).lower()) if match else ""
+        caption = match.group(1) if match else word.text
+        normalized = re.sub(
+            r"[^a-z]",
+            "",
+            caption.lower(),
+        )
+        if match:
+            return normalized
+        if normalized.startswith("notifyparly"):
+            normalized = "notifyparty" + normalized[len("notifyparly"):]
+        exact_labels = {
+            "shipper",
+            "consignee",
+            "notifyparty",
+            "alsonotifyparty",
+            "documentno",
+            "exportreferences",
+            "forwardingagent",
+            "precarriageby",
+            "placeofreceipt",
+            "oceanvessel",
+            "vessel",
+            "portofloading",
+            "portofdischarge",
+            "placeofdelivery",
+        }
+        if normalized in exact_labels:
+            return normalized
+
+        # OCR can merge a form caption with its explanatory text. Match only
+        # known labels at the start of the OCR box; values remain native PDF text.
+        for normalized_prefix in normalized_label_prefixes:
+            if not normalized.startswith(normalized_prefix):
+                continue
+            suffix = normalized[len(normalized_prefix):]
+            if normalized_prefix == "shipper" and suffix.startswith("s"):
+                continue
+            if re.match(
+                r"^(?:is|are|was|were|has|have|had|shall|must|will|should|may|can|could|would|who|which|that)",
+                suffix,
+            ):
+                continue
+            return normalized_prefix
+        return ""
 
     captions = [normalized_caption(word) for word in ocr_words]
     loading = next(
@@ -460,7 +526,7 @@ def _outlined_form_label_lines(
             clip = fitz.Rect(0, loading.y1 + 3, right_column - 5, cargo_top - 6)
             if not clip.is_empty and 10 <= clip.height <= page.rect.height * 0.15:
                 route_words, _ = _extract_scanned_page_words_and_text(
-                    page, page_num, total_pages, file_path,
+                    page, page_num, file_path,
                     clip=clip, dpi=250, allow_fallback=False,
                 )
                 ocr_words.extend(
@@ -630,7 +696,7 @@ def _extract_single_page(
         is_garbled = _is_garbled_native_text(native_text, log=False)
         min_ocr_chars = 30 if is_garbled else max(total_chars, len(native_text.strip()))
         ocr_words, ocr_fallback_text = _extract_scanned_page_words_and_text(
-            page, page_num, total_pages, file_path
+            page, page_num, file_path
         )
         if ocr_words and sum(len(w.text) for w in ocr_words) > min_ocr_chars:
             words = ocr_words
@@ -692,7 +758,7 @@ def _extract_single_page(
 
     if is_shipping_doc:
         anchor_lines = (
-            _outlined_form_label_lines(page, file_path, page_num, total_pages)
+            _outlined_form_label_lines(page, file_path, page_num)
             if not is_ocr_words else []
         )
         body_text = _reconstruct_shipping_or_form_page(
@@ -2117,7 +2183,6 @@ def _detect_repeating_margin_lines(doc: Any) -> set[str]:
 def _extract_scanned_page_words_and_text(
     page: Any,
     page_num: int,
-    total_pages: int,
     file_path: str,
     *,
     clip: Optional[Any] = None,

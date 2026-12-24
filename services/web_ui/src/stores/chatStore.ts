@@ -8,6 +8,7 @@ import {
   fetchConversation,
   fetchConversations,
   renameConversationApi,
+  saveMessageFeedback,
   uploadDocumentFile,
 } from "../api/endpoints";
 import { ApiError } from "../api/client";
@@ -31,11 +32,11 @@ interface ChatState {
   sendMessage: (
     query: string,
     attachedFiles?: File[],
-    options?: { isRegenerate?: boolean; targetMessageId?: string }
+    options?: { isRegenerate?: boolean; targetMessageId?: string; regenerateTurnId?: string }
   ) => Promise<void>;
   stopStreaming: () => void;
   regenerate: (messageId?: string) => Promise<void>;
-  setFeedback: (conversationId: string, messageId: string, feedback: "up" | "down") => void;
+  setFeedback: (conversationId: string, messageId: string, feedback: "up" | "down") => Promise<void>;
   clearAll: () => Promise<void>;
 }
 
@@ -77,10 +78,13 @@ function mapStoredMessageToChatMessage(msg: ApiStoredMessage): ChatMessage {
 
   return {
     id: msg.id,
+    serverMessageId: msg.id,
+    turnId: msg.turn_id,
     role: msg.role === "assistant" ? "assistant" : "user",
     content: msg.content || "",
     sources,
     status,
+    feedback: msg.feedback ?? undefined,
     createdAt: msg.created_at ? new Date(msg.created_at).getTime() : Date.now(),
   };
 }
@@ -249,6 +253,18 @@ export const useChatStore = create<ChatState>()(
             const prev = s.conversations[id];
             const prevMsgs = prev?.messages || [];
             const messages = rawMessages.map((m, idx) => {
+              const pending = prevMsgs.find(
+                (previous) => previous.serverMessageId === m.id && previous.feedbackPending
+              );
+              if (pending) {
+                m = {
+                  ...m,
+                  feedback: pending.feedback,
+                  feedbackPending: true,
+                  feedbackPendingAction: pending.feedbackPendingAction,
+                  feedbackSaving: pending.feedbackSaving,
+                };
+              }
               if (m.role === "assistant" && !m.content.trim()) {
                 const localCandidate = prevMsgs[idx];
                 if (
@@ -373,13 +389,14 @@ export const useChatStore = create<ChatState>()(
       sendMessage: async (
         query: string,
         attachedFiles?: File[],
-        options?: { isRegenerate?: boolean; targetMessageId?: string }
+        options?: { isRegenerate?: boolean; targetMessageId?: string; regenerateTurnId?: string }
       ) => {
         const trimmedQuery = query.trim();
         const files = attachedFiles ?? [];
         const hasFiles = files.length > 0;
         const isRegenerate = options?.isRegenerate ?? false;
         const targetMessageId = options?.targetMessageId;
+        const regenerateTurnId = options?.regenerateTurnId;
 
         if (!trimmedQuery && !hasFiles) return;
         if (get().isStreaming) return;
@@ -401,6 +418,24 @@ export const useChatStore = create<ChatState>()(
         let isFirstMessage = false;
         let nextTitle = "";
         let accumulatedContent = "";
+        let regenerationFailed = false;
+        let regenerationSucceeded = false;
+
+        const removeRegenerationCandidate = () => {
+          set((state) => {
+            const conv = state.conversations[conversationId];
+            if (!conv) return {};
+            return {
+              conversations: {
+                ...state.conversations,
+                [conversationId]: {
+                  ...conv,
+                  messages: conv.messages.filter((m) => m.id !== assistantMsgId),
+                },
+              },
+            };
+          });
+        };
 
         // Cập nhật tin nhắn trợ lý (bỏ qua nếu cuộc trò chuyện đã bị xóa)
         const updateAssistant = (patch: Partial<ChatMessage>) => {
@@ -444,27 +479,13 @@ export const useChatStore = create<ChatState>()(
 
               let newMessages: ChatMessage[];
               if (isRegenerate) {
-                // Khi regenerate: KHÔNG thêm tin nhắn user mới!
-                // Thay thế tin nhắn assistant cũ (tìm theo targetMessageId) bằng assistantMsg mới
+                // Giữ câu trả lời cũ trên giao diện cho đến khi câu trả lời mới hoàn tất.
                 const copy = [...conv.messages];
                 const targetIdx = targetMessageId
                   ? copy.findIndex((m) => m.id === targetMessageId)
                   : -1;
                 if (targetIdx !== -1) {
-                  copy[targetIdx] = assistantMsg;
-                } else {
-                  let lastAssistantIdx = -1;
-                  for (let i = copy.length - 1; i >= 0; i--) {
-                    if (copy[i].role === "assistant") {
-                      lastAssistantIdx = i;
-                      break;
-                    }
-                  }
-                  if (lastAssistantIdx !== -1) {
-                    copy[lastAssistantIdx] = assistantMsg;
-                  } else {
-                    copy.push(assistantMsg);
-                  }
+                  copy.splice(targetIdx + 1, 0, assistantMsg);
                 }
                 newMessages = copy;
               } else {
@@ -577,34 +598,75 @@ export const useChatStore = create<ChatState>()(
               modifier_skill_ids: activeModifierSkillIds,
               selected_document_ids: selectedDocIds,
               is_regenerate: isRegenerate,
+              regenerate_turn_id: regenerateTurnId,
             },
             controller.signal
           );
 
           for await (const event of stream) {
-            if (event.type === "sources") {
+            if (event.type === "started") {
+              updateAssistant({ turnId: event.turnId, serverMessageId: event.messageId });
+            } else if (event.type === "sources") {
               updateAssistant({ sources: event.data });
             } else if (event.type === "token") {
               accumulatedContent += event.data;
               updateAssistant({ content: accumulatedContent });
             } else if (event.type === "error") {
+              if (isRegenerate) regenerationFailed = true;
               updateAssistant({
                 content: accumulatedContent || event.data || "An error occurred while generating.",
                 status: "error",
               });
             } else if (event.type === "done") {
-              updateAssistant({
-                content: accumulatedContent || "No response received. Please try again.",
-                status: "done",
-              });
+              if (isRegenerate) {
+                regenerationSucceeded = !regenerationFailed && !!accumulatedContent.trim();
+                if (regenerationSucceeded) {
+                  updateAssistant({ content: accumulatedContent, status: "done" });
+                }
+              } else {
+                updateAssistant({
+                  content: accumulatedContent || "No response received. Please try again.",
+                  status: "done",
+                });
+              }
 
               if (isFirstMessage && nextTitle && nextTitle !== "New chat") {
                 renameConversationApi(conversationId, nextTitle).catch(() => {});
               }
             }
           }
+
+          if (isRegenerate) {
+            if (regenerationSucceeded) {
+              set((state) => {
+                const conv = state.conversations[conversationId];
+                if (!conv) return {};
+                return {
+                  conversations: {
+                    ...state.conversations,
+                    [conversationId]: {
+                      ...conv,
+                      messages: conv.messages.filter((m) => m.id !== targetMessageId),
+                    },
+                  },
+                };
+              });
+            } else {
+              removeRegenerationCandidate();
+              useToastStore.getState().pushToast(
+                "Không thể tạo lại câu trả lời. Câu trả lời cũ vẫn được giữ nguyên.",
+                "error"
+              );
+            }
+          }
         } catch (err: unknown) {
-          if (controller.signal.aborted) {
+          if (isRegenerate) {
+            removeRegenerationCandidate();
+            useToastStore.getState().pushToast(
+              "Không thể tạo lại câu trả lời. Câu trả lời cũ vẫn được giữ nguyên.",
+              "error"
+            );
+          } else if (controller.signal.aborted) {
             updateAssistant({ status: "stopped" });
           } else {
             const errText = err instanceof Error ? err.message : "Failed to connect to assistant";
@@ -713,6 +775,13 @@ export const useChatStore = create<ChatState>()(
 
         if (targetIndex === -1) return;
         const targetMsg = conv.messages[targetIndex];
+        if (!targetMsg.turnId) {
+          useToastStore.getState().pushToast(
+            "Không thể tạo lại câu trả lời này vì thiếu thông tin lượt chat.",
+            "error"
+          );
+          return;
+        }
 
         // Find the preceding user message
         let userPrompt = "";
@@ -730,10 +799,20 @@ export const useChatStore = create<ChatState>()(
         await get().sendMessage(userPrompt, undefined, {
           isRegenerate: true,
           targetMessageId: targetMsg.id,
+          regenerateTurnId: targetMsg.turnId,
         });
       },
 
-      setFeedback: (conversationId: string, messageId: string, feedback: "up" | "down") => {
+      setFeedback: async (conversationId: string, messageId: string, feedback: "up" | "down") => {
+        const message = get().conversations[conversationId]?.messages.find((m) => m.id === messageId);
+        if (!message || message.feedbackSaving) return;
+        if (!message.serverMessageId || message.status !== "done") {
+          useToastStore.getState().pushToast("Không thể đánh giá câu trả lời chưa được lưu.", "error");
+          return;
+        }
+        const nextFeedback = message.feedbackPending && message.feedbackPendingAction === feedback
+          ? message.feedback
+          : message.feedback === feedback ? undefined : feedback;
         set((state) => {
           const conv = state.conversations[conversationId];
           if (!conv) return state;
@@ -746,7 +825,10 @@ export const useChatStore = create<ChatState>()(
                   m.id === messageId
                     ? {
                         ...m,
-                        feedback: m.feedback === feedback ? undefined : feedback,
+                        feedback: nextFeedback,
+                        feedbackPending: true,
+                        feedbackPendingAction: feedback,
+                        feedbackSaving: true,
                       }
                     : m
                 ),
@@ -754,6 +836,46 @@ export const useChatStore = create<ChatState>()(
             },
           };
         });
+        try {
+          const result = await saveMessageFeedback(conversationId, message.serverMessageId, nextFeedback ?? null);
+          set((state) => {
+            const conv = state.conversations[conversationId];
+            if (!conv) return {};
+            return {
+              conversations: {
+                ...state.conversations,
+                [conversationId]: {
+                  ...conv,
+                  messages: conv.messages.map((m) =>
+                    m.serverMessageId === message.serverMessageId
+                      ? { ...m, feedback: result.feedback ?? undefined, feedbackPending: false, feedbackPendingAction: undefined, feedbackSaving: false }
+                      : m
+                  ),
+                },
+              },
+            };
+          });
+        } catch {
+          set((state) => {
+            const conv = state.conversations[conversationId];
+            if (!conv) return {};
+            return {
+              conversations: {
+                ...state.conversations,
+                [conversationId]: {
+                  ...conv,
+                  messages: conv.messages.map((m) =>
+                    m.serverMessageId === message.serverMessageId ? { ...m, feedbackSaving: false } : m
+                  ),
+                },
+              },
+            };
+          });
+          useToastStore.getState().pushToast(
+            "Chưa lưu được đánh giá. Bấm lại để thử lưu.",
+            "error"
+          );
+        }
       },
 
       clearAll: async () => {
@@ -777,9 +899,11 @@ export const useChatStore = create<ChatState>()(
         for (const [id, conv] of Object.entries(state.conversations)) {
           sanitizedConversations[id] = {
             ...conv,
-            messages: conv.messages.map((m) =>
-              m.status === "streaming" ? { ...m, status: "stopped" } : m
-            ),
+            messages: conv.messages.map((m) => ({
+              ...m,
+              status: m.status === "streaming" ? "stopped" : m.status,
+              feedbackSaving: false,
+            })),
           };
         }
         return {

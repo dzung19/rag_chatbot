@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useNavigate } from "react-router";
-import { ArrowLeft, History, ScrollText, Shield } from "lucide-react";
+import { ArrowLeft, BarChart3, History, ScrollText, Shield } from "lucide-react";
 import styles from "./Admin.module.css";
 
 export function AdminLayout() {
@@ -20,6 +20,9 @@ export function AdminLayout() {
       </header>
 
       <nav className={styles.tabs}>
+        <NavLink to="/admin/feedback" className={linkClass}>
+          <BarChart3 size={16} aria-hidden="true" /> Đánh giá
+        </NavLink>
         <NavLink to="/admin/conversations/deleted" className={linkClass}>
           <History size={16} aria-hidden="true" /> Chat đã xóa
         </NavLink>

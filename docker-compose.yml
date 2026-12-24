@@ -13,8 +13,6 @@ services:
     container_name: rag-ollama
     volumes:
       - ollama_data:/root/.ollama
-    ports:
-      - "11434:11434"
     environment:
       - OLLAMA_NUM_PARALLEL=${OLLAMA_NUM_PARALLEL:-1}
       - OLLAMA_MAX_LOADED_MODELS=${OLLAMA_MAX_LOADED_MODELS:-1}
@@ -37,22 +35,32 @@ services:
     image: ollama/ollama:latest
     container_name: rag-ollama-init
 
-    profiles:
-      - model-init
-
     depends_on:
       ollama:
         condition: service_healthy
     entrypoint: >
       sh -c "
-        echo 'Pulling Gemma 4 E4B model...' &&
-        ollama pull gemma4:latest &&
-        echo 'Pulling nomic-embed-text model...' &&
-        ollama pull nomic-embed-text-v2-moe:latest &&
+        ensure_model() {
+          model=\"$$1\";
+          if ollama show \"$$model\" >/dev/null 2>&1; then
+            echo \"Model already available: $$model\";
+          else
+            echo \"Pulling model: $$model\" &&
+            ollama pull \"$$model\";
+          fi;
+        };
+        ensure_model \"$$OLLAMA_MODEL\" &&
+        ensure_model \"$$OLLAMA_EMBED_MODEL\" &&
+        if [ -n \"$$OLLAMA_VISION_MODEL\" ]; then
+          ensure_model \"$$OLLAMA_VISION_MODEL\";
+        fi &&
         echo 'Models ready!'
       "
     environment:
       - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:e4b}
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      - OLLAMA_VISION_MODEL=${OLLAMA_VISION_MODEL:-}
     restart: "no"
     networks:
       - rag-network
@@ -64,8 +72,6 @@ services:
     image: postgres:16-alpine
     container_name: rag-postgres
     restart: unless-stopped
-    ports:
-      - "5432:5432"
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-rag_user}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag_password}
@@ -86,9 +92,6 @@ services:
   rabbitmq:
     image: rabbitmq:3.13-management-alpine
     container_name: rag-rabbitmq
-    ports:
-      - "5672:5672"
-      - "15672:15672"
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-rag_mq}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-rag_mq_password}
@@ -105,6 +108,18 @@ services:
       - rag-network
 
   # -------------------------------------------------------------------------
+  # Vector Database — Qdrant
+  # -------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.12.6
+    container_name: rag-qdrant
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+    networks:
+      - rag-network
+
+  # -------------------------------------------------------------------------
   # Document Ingestion Service
   # -------------------------------------------------------------------------
   ingestion:
@@ -112,16 +127,17 @@ services:
       context: .
       dockerfile: services/ingestion/Dockerfile
     container_name: rag-ingestion
-    ports:
-      - "8001:8001"
     volumes:
       - uploaded_docs:/app/uploaded_docs
       - shared_data:/app/shared_data
     env_file: .env
     environment:
       - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:e4b}
+      - OLLAMA_EMBED_MODEL=${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      - OLLAMA_VISION_MODEL=${OLLAMA_VISION_MODEL:-}
       - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg://rag_user:rag_password@postgres:5432/rag_chatbot}
-      - QDRANT_URL=${QDRANT_URL:-http://host.docker.internal:6333}
+      - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
       - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - RABBITMQ_URL=${RABBITMQ_URL:-amqp://rag_mq:rag_mq_password@rabbitmq:5672/}
       - INGEST_WORKER_PREFETCH=${INGEST_WORKER_PREFETCH:-1}
@@ -129,10 +145,14 @@ services:
     depends_on:
       ollama:
         condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      qdrant:
+        condition: service_started
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8001/ingest/health || exit 1"]
@@ -151,24 +171,27 @@ services:
       context: .
       dockerfile: services/rag_engine/Dockerfile
     container_name: rag-engine
-    ports:
-      - "8002:8002"
     volumes:
       - shared_data:/app/shared_data
     env_file: .env
     environment:
       - OLLAMA_HOST=http://ollama:11434
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:e4b}
       - LLM_MAX_CONCURRENCY=${LLM_MAX_CONCURRENCY:-1}
       - LLM_QUEUE_TIMEOUT=${LLM_QUEUE_TIMEOUT:-120}
-      - QDRANT_URL=${QDRANT_URL:-http://host.docker.internal:6333}
+      - QDRANT_URL=${QDRANT_URL:-http://qdrant:6333}
       - QDRANT_API_KEY=${QDRANT_API_KEY:-}
       - DATABASE_URL=${DATABASE_URL:-postgresql+psycopg://rag_user:rag_password@postgres:5432/rag_chatbot}
       - DOC_READY_WAIT_TIMEOUT=${DOC_READY_WAIT_TIMEOUT:-180}
     depends_on:
       ollama:
         condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
+      qdrant:
+        condition: service_started
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8002/rag/health || exit 1"]
@@ -187,8 +210,6 @@ services:
       context: .
       dockerfile: services/conversation_service/Dockerfile
     container_name: rag-conversation
-    ports:
-      - "8005:8005"
     volumes:
       - shared_data:/app/shared_data
     env_file: .env
@@ -219,13 +240,12 @@ services:
       context: .
       dockerfile: services/gateway/Dockerfile
     container_name: rag-gateway
-    ports:
-      - "8000:8000"
     volumes:
       - uploaded_docs:/app/uploaded_docs
       - shared_data:/app/shared_data
     env_file: .env
     environment:
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:e4b}
       - INGESTION_SERVICE_URL=http://ingestion:8001
       - RAG_ENGINE_SERVICE_URL=http://rag-engine:8002
       - CONVERSATION_SERVICE_URL=http://conversation:8005
@@ -240,6 +260,8 @@ services:
       postgres:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      conversation:
         condition: service_healthy
       ingestion:
         condition: service_healthy
@@ -263,8 +285,6 @@ services:
       context: .
       dockerfile: services/onedrive_connector/Dockerfile
     container_name: rag-onedrive-connector
-    ports:
-      - "8004:8004"
     volumes:
       - uploaded_docs:/app/uploaded_docs
       - shared_data:/app/shared_data
@@ -311,8 +331,6 @@ services:
   loki:
     image: grafana/loki:3.0.0
     container_name: rag-loki
-    ports:
-      - "3100:3100"
     volumes:
       - ./logging/loki-config.yml:/etc/loki/config.yml:ro
       - loki_data:/loki
@@ -351,7 +369,7 @@ services:
     image: grafana/grafana:11.0.0
     container_name: rag-grafana
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     volumes:
       - grafana_data:/var/lib/grafana
       - ./logging/grafana/provisioning:/etc/grafana/provisioning:ro
@@ -384,6 +402,8 @@ volumes:
   postgres_data:
     driver: local
   rabbitmq_data:
+    driver: local
+  qdrant_data:
     driver: local
 
 # ---------------------------------------------------------------------------

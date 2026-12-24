@@ -123,6 +123,10 @@ export const AssistantMessage: React.FC<AssistantMessageProps> = ({
                 content={message.content}
                 sources={message.sources}
                 feedback={message.feedback}
+                feedbackPending={message.feedbackPending}
+                feedbackPendingAction={message.feedbackPendingAction}
+                feedbackSaving={message.feedbackSaving}
+                canRate={message.status === "done" && !!message.serverMessageId}
               />
             )}
           </>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -33,6 +34,7 @@ class StoredMessage(BaseModel):
     role: str
     content: str
     status: str
+    feedback: Literal["up", "down"] | None = None
     sources_json: str | None
     created_at: datetime
     updated_at: datetime
@@ -51,6 +53,10 @@ class RenameConversationRequest(BaseModel):
     )
 
 
+class MessageFeedback(BaseModel):
+    feedback: Literal["up", "down"] | None
+
+
 class StartTurnRequest(BaseModel):
     conversation_id: str
     request_id: str
@@ -64,6 +70,24 @@ class StartTurnRequest(BaseModel):
     selected_document_ids: list[str] = Field(
         default_factory=list,
     )
+    generation_context: dict[str, Any] = Field(
+        default_factory=dict,
+    )
+
+
+class RegenerateTurnRequest(BaseModel):
+    request_id: str
+    owner_id: str
+
+
+class RegenerateTurnResponse(BaseModel):
+    turn_id: str
+    user_message_id: str
+    assistant_message_id: str
+    assistant_status: str
+    assistant_content: str
+    query: str
+    generation_context: dict[str, Any]
 
 
 class StartTurnResponse(BaseModel):

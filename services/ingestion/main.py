@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
+import httpx
 from fastapi import (
     Depends,
     FastAPI,
@@ -554,27 +555,63 @@ async def health_check():
         except Exception:
             return False
 
+    def _check_ollama_models() -> tuple[bool, str]:
+        settings = get_settings()
+        required_models = {
+            settings.ollama_embed_model,
+            *([settings.ollama_vision_model] if settings.ollama_vision_model else []),
+        }
+        try:
+            response = httpx.get(
+                f"{settings.ollama_host.rstrip('/')}/api/tags",
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            model_names = {
+                model.get("name")
+                for model in response.json().get("models", [])
+                if isinstance(model, dict) and model.get("name")
+            }
+            missing = [
+                model
+                for model in sorted(required_models)
+                if model not in model_names
+                and not (
+                    ":" not in model
+                    and f"{model}:latest" in model_names
+                )
+            ]
+            return not missing, ", ".join(missing)
+        except Exception:
+            return False, ", ".join(sorted(required_models))
+
     async def _check_mq() -> bool:
         if _worker is not None:
             return await _worker.is_healthy()
         return await check_rabbitmq_health()
 
-    qdrant_ok, db_ok, mq_ok = await asyncio.gather(
+    qdrant_ok, db_ok, models_ok, mq_ok = await asyncio.gather(
         asyncio.to_thread(_check_qdrant),
         asyncio.to_thread(_check_db),
+        asyncio.to_thread(_check_ollama_models),
         _check_mq(),
     )
+    ollama_models_ok, missing_models = models_ok
 
-    all_ok = qdrant_ok and db_ok and mq_ok
+    all_ok = qdrant_ok and db_ok and mq_ok and ollama_models_ok
     details = (
         f"Qdrant: {'connected' if qdrant_ok else 'unavailable'} | "
         f"DB: {'connected' if db_ok else 'unavailable'} | "
-        f"RabbitMQ: {'connected' if mq_ok else 'unavailable'}"
+        f"RabbitMQ: {'connected' if mq_ok else 'unavailable'} | "
+        f"Ollama models: {'ready' if ollama_models_ok else f'missing {missing_models}'}"
     )
+
+    if not all_ok:
+        raise HTTPException(status_code=503, detail=details)
 
     return ServiceHealth(
         service="ingestion",
-        status="healthy" if all_ok else "degraded",
+        status="healthy",
         version="0.1.0",
         details=details,
     )

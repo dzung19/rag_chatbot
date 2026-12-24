@@ -21,6 +21,9 @@
 .pageHeader { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; margin-bottom: 16px; }
 .pageHeader h2 { margin: 0 0 4px; font-size: 20px; }
 .muted { margin: 0; color: #64748b; font-size: 14px; }
+.statsGrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; }
+.statsCard { padding: 20px; background: #fff; border: 1px solid #e2e8f0; border-radius: 12px; }
+.statsValue { display: block; margin-top: 8px; color: #0f172a; font-size: 28px; font-weight: 600; }
 
 .searchBox {
   display: flex; align-items: center; gap: 8px; max-width: 360px; margin-bottom: 16px;

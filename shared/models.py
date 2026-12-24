@@ -132,6 +132,10 @@ class ChatRequest(BaseModel):
         default=False,
         description="Whether this query is regenerating a previous response"
     )
+    regenerate_turn_id: Optional[str] = Field(
+        default=None,
+        description="Persisted chat turn to replace after successful regeneration"
+    )
 
 
 class SourceDocument(BaseModel):
@@ -142,6 +146,20 @@ class SourceDocument(BaseModel):
     content: str
     score: float
     page: Optional[int] = None
+
+
+class DeliveryToExportRequest(BaseModel):
+    document_ids: list[str] = Field(min_length=2, max_length=2)
+
+
+class DeliveryToExportData(BaseModel):
+    checklist_value: Optional[str] = None
+    bl_value: Optional[str] = None
+    bl_partial: bool = False
+    detail: str = ""
+    needs_review: bool = False
+    status: Optional[str] = None
+    bl_absent: bool = False
 
 
 class ChatResponse(BaseModel):

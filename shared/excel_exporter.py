@@ -7,11 +7,16 @@ and generates a professional 2-sheet Excel file (.xlsx) using openpyxl.
 from __future__ import annotations
 
 import io
+import math
 import re
 from typing import Any, List, Tuple
+import unicodedata
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.comments import Comment
+
+from shared.models import DeliveryToExportData
 
 
 def reconcile_compare_counts(md: str) -> str:
@@ -359,12 +364,119 @@ def _expand_container_rows_for_excel(
     return new_t1, new_t2
 
 
-def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối chiếu") -> bytes:
+def _restore_delivery_to_rows(
+    t1_rows: List[List[str]],
+    t2_rows: List[List[str]],
+    data: DeliveryToExportData | None,
+) -> tuple[bool, bool]:
+    """Restore shortened Delivery To values without inventing missing data."""
+    warned = False
+    moved = False
+    moved_rows: list[list[str]] = []
+    found_delivery = False
+
+    def restore(original: str, candidate: str | None, partial: bool = False) -> tuple[str, bool]:
+        abbreviated = bool(re.search(r"\.{3,}|…", original))
+        if candidate is None:
+            if data is not None or abbreviated or not original.strip():
+                return "CHƯA XÁC ĐỊNH (cần kiểm tra chứng từ nguồn)", True
+            return original, False
+        if len(candidate) > 32767:
+            return "CHƯA XÁC ĐỊNH (dữ liệu vượt giới hạn ô Excel)", True
+        if not original.strip():
+            return candidate, False
+        def normalize(value: str) -> str:
+            return "".join(char for char in unicodedata.normalize("NFKC", value).upper() if char.isalnum())
+        parts = re.split(r"\.{3,}|…", original)
+        target = normalize(candidate)
+        normalized_parts = [normalize(part) for part in parts]
+        if partial and not abbreviated and normalized_parts[0].startswith(target):
+            return candidate, False
+        if not normalized_parts[0] or not target.startswith(normalized_parts[0]):
+            return "CHƯA XÁC ĐỊNH (dữ liệu nguồn không khớp báo cáo)", True
+        position = 0
+        for part in normalized_parts:
+            found = target.find(part, position)
+            if found < 0:
+                return "CHƯA XÁC ĐỊNH (dữ liệu nguồn không khớp báo cáo)", True
+            position = found + len(part)
+        if len(normalized_parts) > 1 and normalized_parts[-1] and position != len(target):
+            return "CHƯA XÁC ĐỊNH (dữ liệu nguồn không khớp báo cáo)", True
+        return candidate, False
+
+    for rows in (t1_rows, t2_rows):
+        for row in list(rows):
+            if len(row) < 5 or row[0].strip() != "5" or not re.search(r"\bDELIVERY\s+TO\b", row[1], re.I):
+                continue
+            found_delivery = True
+            if data is None:
+                warned = True
+            row[2], cl_warning = restore(row[2], data.checklist_value if data else None)
+            if data is not None and data.bl_absent:
+                row[3], bl_warning = "KHÔNG TÌM THẤY TRÊN BL", False
+            else:
+                row[3], bl_warning = restore(
+                    row[3], data.bl_value if data else None, bool(data and data.bl_partial),
+                )
+            status_changed = data is not None and data.status is not None and data.status.upper() != row[4].upper()
+            if cl_warning or bl_warning or status_changed or (data is not None and data.needs_review):
+                warned = True
+                row[4] = "KHÔNG HIỂU"
+                note = "Delivery To chưa thể xác minh đầy đủ; kiểm tra chứng từ nguồn."
+                if data and data.detail:
+                    extra_detail = data.detail.strip()
+                    existing_detail = row[5].strip() if len(row) > 5 else ""
+                    if existing_detail and extra_detail.startswith(existing_detail):
+                        extra_detail = extra_detail[len(existing_detail):].strip()
+                    elif extra_detail and extra_detail in existing_detail:
+                        extra_detail = ""
+                    if extra_detail:
+                        note += f" {extra_detail}"
+                if rows is t1_rows:
+                    rows.remove(row)
+                    moved_rows.append(row + [note])
+                    moved = True
+                else:
+                    while len(row) < 6:
+                        row.append("")
+                    row[5] = f"{row[5]} {note}".strip()
+    if not found_delivery and data is not None:
+        cl_value, _ = restore("", data.checklist_value)
+        bl_value, _ = restore("", data.bl_value)
+        moved_rows.append([
+            "5", "DELIVERY TO", cl_value, bl_value, "KHÔNG HIỂU",
+            "Báo cáo gốc thiếu hạng mục này; cần kiểm tra chứng từ nguồn.",
+        ])
+        warned = True
+        moved = True
+    t2_rows.extend(moved_rows)
+    return warned, moved
+
+
+def generate_compare_excel_bytes(
+    md_content: str,
+    title: str = "Báo cáo đối chiếu",
+    delivery_to: DeliveryToExportData | None = None,
+) -> bytes:
     """Generate Excel binary bytes containing 2 sheets:
     1. Điểm đúng
     2. Điểm sai & Không tìm thấy
     """
     t1_rows, t1_summary, t2_rows, t2_summary = parse_compare_tables(md_content)
+    _, moved = _restore_delivery_to_rows(t1_rows, t2_rows, delivery_to)
+    if moved:
+        t1_summary = f"Tổng số điểm đúng: {len(t1_rows)}"
+        counts = {"SAI": 0, "KHÔNG TÌM THẤY": 0, "KHÔNG HIỂU": 0}
+        for row in t2_rows:
+            status = row[4].upper()
+            for name in ("KHÔNG TÌM THẤY", "KHÔNG HIỂU", "SAI"):
+                if name in status:
+                    counts[name] += 1
+                    break
+        t2_summary = (
+            f"Tổng số điểm SAI: {counts['SAI']} | KHÔNG TÌM THẤY: "
+            f"{counts['KHÔNG TÌM THẤY']} | KHÔNG HIỂU: {counts['KHÔNG HIỂU']}"
+        )
     t1_rows, t2_rows = _expand_container_rows_for_excel(t1_rows, t2_rows)
 
     wb = Workbook()
@@ -406,6 +518,13 @@ def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối
     align_center = Alignment(horizontal="center", vertical="top", wrap_text=True)
     align_left = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
+    def delivery_row_height(values: list[str], minimum: int) -> int:
+        lines = max(
+            sum(max(1, math.ceil(len(line) / 40)) for line in value.split("\n"))
+            for value in values
+        )
+        return min(409, max(minimum, 15 * lines))
+
     # ----------------------------------------------------
     # Sheet 1: Điểm đúng
     # ----------------------------------------------------
@@ -436,7 +555,18 @@ def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối
     curr_row = 3
     for row in t1_rows:
         ws1.append(row)
-        ws1.row_dimensions[curr_row].height = 22
+        ws1.row_dimensions[curr_row].height = (
+            delivery_row_height(row[2:4], 22)
+            if row[0].strip() == "5" else 22
+        )
+        if row[0].strip() == "5":
+            for col in (3, 4):
+                ws1.cell(row=curr_row, column=col).data_type = "s"
+                ws1.cell(row=curr_row, column=col).comment = Comment(
+                    "Dữ liệu được kiểm tra lại từ chứng từ hiện tại lúc xuất Excel."
+                    if delivery_to else "Chưa thể kiểm tra dữ liệu này với chứng từ nguồn.",
+                    "RAG Chatbot",
+                )
 
         ws1.cell(row=curr_row, column=1).alignment = align_center  # STT
         ws1.cell(row=curr_row, column=1).font = data_font_bold
@@ -521,7 +651,18 @@ def generate_compare_excel_bytes(md_content: str, title: str = "Báo cáo đối
     curr_row = 3
     for row in t2_rows:
         ws2.append(row)
-        ws2.row_dimensions[curr_row].height = 24
+        ws2.row_dimensions[curr_row].height = (
+            delivery_row_height(row[2:4] + [row[5]], 24)
+            if row[0].strip() == "5" else 24
+        )
+        if row[0].strip() == "5":
+            for col in (3, 4):
+                ws2.cell(row=curr_row, column=col).data_type = "s"
+                ws2.cell(row=curr_row, column=col).comment = Comment(
+                    "Dữ liệu được kiểm tra lại từ chứng từ hiện tại lúc xuất Excel."
+                    if delivery_to else "Chưa thể kiểm tra dữ liệu này với chứng từ nguồn.",
+                    "RAG Chatbot",
+                )
 
         ws2.cell(row=curr_row, column=1).alignment = align_center  # STT
         ws2.cell(row=curr_row, column=1).font = data_font_bold

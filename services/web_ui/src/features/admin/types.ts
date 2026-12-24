@@ -18,4 +18,9 @@ export interface AuditLogEntry {
   created_at: string;
 }
 
+export interface FeedbackStats {
+  likes: number;
+  dislikes: number;
+}
+
 export const RETENTION_DAYS = 30;

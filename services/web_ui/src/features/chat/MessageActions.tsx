@@ -12,6 +12,10 @@ interface MessageActionsProps {
   content: string;
   sources?: Source[];
   feedback?: "up" | "down";
+  feedbackPending?: boolean;
+  feedbackPendingAction?: "up" | "down";
+  feedbackSaving?: boolean;
+  canRate: boolean;
 }
 
 function sanitizeFilenamePart(raw: string): string {
@@ -66,6 +70,10 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
   content,
   sources,
   feedback,
+  feedbackPending,
+  feedbackPendingAction,
+  feedbackSaving,
+  canRate,
 }) => {
   const { regenerate, setFeedback, isStreaming } = useChatStore();
   const { pushToast } = useToastStore();
@@ -100,7 +108,12 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
     try {
       const docName = buildExportDocumentName(sources, content);
       const exportName = `Ket_qua_doi_chieu_BL_${docName}`;
-      const blob = await exportCompareExcelApi(content, exportName);
+      const documentIds = [...new Set(
+        (sources || []).map((source) => source.document_id).filter((id): id is string => !!id)
+      )];
+      const blob = await exportCompareExcelApi(
+        content, exportName, documentIds.length === 2 ? documentIds : []
+      );
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -109,7 +122,7 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
       a.click();
       window.URL.revokeObjectURL(url);
       document.body.removeChild(a);
-      pushToast("Xuất file Excel thành công! (2 sheet: Điểm đúng, Điểm sai & Không tìm thấy)", "success");
+      pushToast("Xuất file Excel thành công.", "success");
     } catch (err) {
       console.error("Export Excel error:", err);
       pushToast("Xuất file Excel thất bại. Vui lòng thử lại sau.", "error");
@@ -158,7 +171,9 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
 
       <button
         className={`${styles.actionBtn} ${feedback === "up" ? styles.active : ""}`}
-        onClick={() => setFeedback(conversationId, messageId, "up")}
+        onClick={() => void setFeedback(conversationId, messageId, "up")}
+        disabled={!canRate || feedbackSaving}
+        aria-pressed={feedback === "up"}
         title="Good response"
         aria-label="Thumbs up"
       >
@@ -167,12 +182,19 @@ export const MessageActions: React.FC<MessageActionsProps> = ({
 
       <button
         className={`${styles.actionBtn} ${feedback === "down" ? styles.active : ""}`}
-        onClick={() => setFeedback(conversationId, messageId, "down")}
+        onClick={() => void setFeedback(conversationId, messageId, "down")}
+        disabled={!canRate || feedbackSaving}
+        aria-pressed={feedback === "down"}
         title="Bad response"
         aria-label="Thumbs down"
       >
         <ThumbsDown size={14} />
       </button>
+      {feedbackPending && !feedbackSaving && (
+        <span role="status">
+          Đánh giá chưa được lưu. Bấm lại {feedbackPendingAction === "up" ? "Like" : "Dislike"} để thử lưu.
+        </span>
+      )}
     </div>
   );
 };

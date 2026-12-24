@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime, timezone
+from typing import Literal
 from uuid import uuid4
 from sqlalchemy import update
 from .models import AdminAuditLog
@@ -39,12 +40,14 @@ def build_title(content: str) -> str:
 def build_input_hash(
     content: str,
     selected_document_ids: list[str],
+    generation_context: dict | None = None,
 ) -> str:
     payload = json.dumps(
         {
             "content": content.strip(),
             "selected_document_ids":
                 sorted(selected_document_ids),
+            "generation_context": generation_context or {},
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -103,6 +106,33 @@ def get_conversation(
     ).first()
 
 
+def set_message_feedback(
+    session: Session,
+    *,
+    conversation_id: str,
+    message_id: str,
+    owner_id: str,
+    feedback: Literal["up", "down"] | None,
+) -> bool:
+    owned_conversation = select(Conversation.id).where(
+        Conversation.id == conversation_id,
+        Conversation.owner_id == owner_id,
+        Conversation.deleted_at.is_(None),
+    ).exists()
+    result = session.execute(
+        update(Message)
+        .where(
+            Message.id == message_id,
+            Message.conversation_id == conversation_id,
+            Message.role == "assistant",
+            Message.status == "completed",
+            owned_conversation,
+        )
+        .values(feedback=feedback)
+    )
+    return result.rowcount == 1
+
+
 def start_turn(
     session: Session,
     *,
@@ -111,6 +141,7 @@ def start_turn(
     owner_id: str,
     content: str,
     selected_document_ids: list[str],
+    generation_context: dict | None = None,
 ) -> tuple[
     ChatTurn,
     Message,
@@ -120,6 +151,7 @@ def start_turn(
     input_hash = build_input_hash(
         content,
         selected_document_ids,
+        generation_context,
     )
 
     conversation = session.get(
@@ -197,6 +229,26 @@ def start_turn(
             True,
         )
 
+    return _create_turn(
+        session,
+        conversation=conversation,
+        request_id=request_id,
+        content=content,
+        input_hash=input_hash,
+        generation_context=generation_context or {},
+    ) + (False,)
+
+
+def _create_turn(
+    session: Session,
+    *,
+    conversation: Conversation,
+    request_id: str,
+    content: str,
+    input_hash: str,
+    generation_context: dict,
+    replaces_turn_id: str | None = None,
+) -> tuple[ChatTurn, Message, Message]:
     max_sequence = session.scalar(
         select(
             func.coalesce(
@@ -205,21 +257,23 @@ def start_turn(
             )
         ).where(
             Message.conversation_id
-            == conversation_id,
+            == conversation.id,
         )
     )
 
     turn = ChatTurn(
         id=str(uuid4()),
-        conversation_id=conversation_id,
+        conversation_id=conversation.id,
         request_id=request_id,
         input_hash=input_hash,
+        generation_context=generation_context,
+        replaces_turn_id=replaces_turn_id,
         status="generating",
     )
 
     user_message = Message(
         id=str(uuid4()),
-        conversation_id=conversation_id,
+        conversation_id=conversation.id,
         turn_id=turn.id,
         sequence=int(max_sequence) + 1,
         role="user",
@@ -229,7 +283,7 @@ def start_turn(
 
     assistant_message = Message(
         id=str(uuid4()),
-        conversation_id=conversation_id,
+        conversation_id=conversation.id,
         turn_id=turn.id,
         sequence=int(max_sequence) + 2,
         role="assistant",
@@ -249,12 +303,64 @@ def start_turn(
 
     session.flush()
 
-    return (
-        turn,
-        user_message,
-        assistant_message,
-        False,
+    return turn, user_message, assistant_message
+
+
+def start_regeneration(
+    session: Session,
+    *,
+    turn_id: str,
+    request_id: str,
+    owner_id: str,
+) -> tuple[ChatTurn, Message, Message, str, dict]:
+    original_turn = session.get(ChatTurn, turn_id)
+    if original_turn is None:
+        raise LookupError("Chat turn was not found.")
+
+    conversation = session.get(Conversation, original_turn.conversation_id)
+    if (
+        conversation is None
+        or conversation.owner_id != owner_id
+        or conversation.deleted_at is not None
+    ):
+        raise PermissionError("Conversation is unavailable.")
+
+    generation_context = original_turn.generation_context
+    if not generation_context:
+        raise ValueError("This chat turn does not have saved regeneration context.")
+
+    original_messages = session.scalars(
+        select(Message).where(Message.turn_id == original_turn.id)
+    ).all()
+    user_message = next(
+        (message for message in original_messages if message.role == "user"),
+        None,
     )
+    assistant_message = next(
+        (message for message in original_messages if message.role == "assistant"),
+        None,
+    )
+    if user_message is None or assistant_message is None:
+        raise ValueError("The original chat turn is incomplete.")
+
+    selected_document_ids = generation_context.get("selected_document_ids", [])
+    if not isinstance(selected_document_ids, list):
+        raise ValueError("Saved document selection is invalid.")
+
+    attempt = _create_turn(
+        session,
+        conversation=conversation,
+        request_id=request_id,
+        content=user_message.content,
+        input_hash=build_input_hash(
+            user_message.content,
+            selected_document_ids,
+            generation_context,
+        ),
+        generation_context=generation_context,
+        replaces_turn_id=original_turn.id,
+    )
+    return (*attempt, user_message.content, generation_context)
 
 
 def complete_turn(
@@ -321,6 +427,37 @@ def complete_turn(
     turn.completed_at = utc_now()
 
     conversation.updated_at = utc_now()
+    if turn.replaces_turn_id:
+        replaced_turn = session.get(ChatTurn, turn.replaces_turn_id)
+        if (
+            replaced_turn is None
+            or replaced_turn.conversation_id != conversation.id
+        ):
+            raise LookupError("Original chat turn was not found.")
+        replaced_messages = session.scalars(
+            select(Message).where(Message.turn_id == replaced_turn.id)
+        ).all()
+        replaced_user = next(
+            (message for message in replaced_messages if message.role == "user"),
+            None,
+        )
+        replaced_assistant = next(
+            (message for message in replaced_messages if message.role == "assistant"),
+            None,
+        )
+        new_user = session.scalars(
+            select(Message).where(
+                Message.turn_id == turn.id,
+                Message.role == "user",
+            )
+        ).first()
+        if replaced_user is None or replaced_assistant is None or new_user is None:
+            raise LookupError("Original chat messages were not found.")
+
+        session.delete(replaced_turn)
+        session.flush()
+        new_user.sequence = replaced_user.sequence
+        assistant_message.sequence = replaced_assistant.sequence
 
 
 def fail_turn(
@@ -354,6 +491,17 @@ def fail_turn(
         or conversation.owner_id != owner_id
         or conversation.deleted_at is not None
     ):
+        return
+
+    if (
+        assistant_message is not None
+        and assistant_message.turn_id != turn.id
+    ):
+        return
+
+    if turn.replaces_turn_id:
+        session.delete(turn)
+        conversation.updated_at = utc_now()
         return
 
     turn.status = "failed"
@@ -502,6 +650,22 @@ def admin_list_deleted(
     ]
 
 
+def admin_feedback_stats(session: Session) -> dict[str, int]:
+    likes, dislikes = session.execute(
+        select(
+            func.count().filter(Message.feedback == "up"),
+            func.count().filter(Message.feedback == "down"),
+        )
+        .join(Conversation, Message.conversation_id == Conversation.id)
+        .where(
+            Conversation.deleted_at.is_(None),
+            Message.role == "assistant",
+            Message.status == "completed",
+        )
+    ).one()
+    return {"likes": likes, "dislikes": dislikes}
+
+
 def admin_restore_conversation(
     session: Session,
     *,
@@ -581,30 +745,3 @@ def admin_list_audit(
             .offset(offset)
         ).all()
     )
-
-
-def delete_last_turn(
-    session: Session,
-    *,
-    conversation_id: str,
-    owner_id: str,
-) -> bool:
-    conversation = session.get(Conversation, conversation_id)
-    if (
-        conversation is None
-        or conversation.owner_id != owner_id
-        or conversation.deleted_at is not None
-    ):
-        return False
-
-    last_turn = session.scalars(
-        select(ChatTurn)
-        .where(ChatTurn.conversation_id == conversation_id)
-        .order_by(ChatTurn.created_at.desc())
-    ).first()
-
-    if last_turn:
-        session.delete(last_turn)
-        session.flush()
-        return True
-    return False

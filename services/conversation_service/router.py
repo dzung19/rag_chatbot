@@ -19,12 +19,13 @@ from .database import (
 )
 from .repository import (
     complete_turn,
-    delete_last_turn,
     fail_turn,
     get_conversation,
     list_conversations,
     rename_conversation,
+    set_message_feedback,
     soft_delete_conversation,
+    start_regeneration,
     start_turn,
 )
 from .schemas import (
@@ -32,6 +33,9 @@ from .schemas import (
     ConversationDetail,
     ConversationSummary,
     FailTurnRequest,
+    MessageFeedback,
+    RegenerateTurnRequest,
+    RegenerateTurnResponse,
     RenameConversationRequest,
     StartTurnRequest,
     StartTurnResponse,
@@ -40,10 +44,12 @@ from shared.admin_permissions import check_admin_id
 from shared.admin_schemas import (
     AdminAuditEntry,
     AdminDeletedConversation,
+    AdminFeedbackStats,
     RestoreConversationRequest,
     RestoreConversationResponse,
 )
 from .repository import (
+    admin_feedback_stats,
     admin_list_audit,
     admin_list_deleted,
     admin_restore_conversation,
@@ -152,6 +158,34 @@ def read_conversation(
         )
 
     return conversation
+
+
+@public_router.patch(
+    "/{conversation_id}/messages/{message_id}/feedback",
+    response_model=MessageFeedback,
+)
+def update_message_feedback(
+    conversation_id: str,
+    message_id: str,
+    request: MessageFeedback,
+    session: DatabaseSession,
+    x_user_id: Annotated[str, Header()],
+):
+    try:
+        updated = set_message_feedback(
+            session,
+            conversation_id=conversation_id,
+            message_id=message_id,
+            owner_id=x_user_id,
+            feedback=request.feedback,
+        )
+        if not updated:
+            raise HTTPException(status_code=404, detail="Message not found or unavailable.")
+        session.commit()
+        return request
+    except Exception:
+        session.rollback()
+        raise
 
 
 @public_router.patch(
@@ -269,6 +303,8 @@ def create_turn(
             selected_document_ids=
                 request
                 .selected_document_ids,
+            generation_context=
+                request.generation_context,
         )
 
         session.commit()
@@ -302,6 +338,52 @@ def create_turn(
             detail=str(error),
         ) from error
 
+    except Exception:
+        session.rollback()
+        raise
+
+
+@internal_router.post(
+    "/turns/{turn_id}/regenerate",
+    response_model=RegenerateTurnResponse,
+)
+def create_regeneration(
+    turn_id: str,
+    request: RegenerateTurnRequest,
+    session: DatabaseSession,
+):
+    try:
+        (
+            turn,
+            user_message,
+            assistant_message,
+            query,
+            generation_context,
+        ) = start_regeneration(
+            session,
+            turn_id=turn_id,
+            request_id=request.request_id,
+            owner_id=request.owner_id,
+        )
+        session.commit()
+        return RegenerateTurnResponse(
+            turn_id=turn.id,
+            user_message_id=user_message.id,
+            assistant_message_id=assistant_message.id,
+            assistant_status=assistant_message.status,
+            assistant_content=assistant_message.content,
+            query=query,
+            generation_context=generation_context,
+        )
+    except LookupError as error:
+        session.rollback()
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except PermissionError as error:
+        session.rollback()
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except ValueError as error:
+        session.rollback()
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except Exception:
         session.rollback()
         raise
@@ -399,24 +481,6 @@ def mark_turn_failed(
         raise
 
 
-@internal_router.delete(
-    "/conversations/{conversation_id}/last-turn",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-def remove_last_turn(
-    conversation_id: str,
-    owner_id: str = Query(...),
-    session: DatabaseSession = None,
-):
-    try:
-        delete_last_turn(session, conversation_id=conversation_id, owner_id=owner_id)
-        session.commit()
-        return Response(status_code=status.HTTP_204_NO_CONTENT)
-    except Exception:
-        session.rollback()
-        raise
-
-
 def verify_admin_actor(
     x_admin_actor_id: Annotated[str, Header()],
 ) -> str:
@@ -426,6 +490,11 @@ def verify_admin_actor(
 
 
 AdminActor = Annotated[str, Depends(verify_admin_actor)]
+
+
+@internal_router.get("/admin/feedback/stats", response_model=AdminFeedbackStats)
+def read_admin_feedback_stats(session: DatabaseSession, actor_id: AdminActor):
+    return admin_feedback_stats(session)
 
 
 @internal_router.get(

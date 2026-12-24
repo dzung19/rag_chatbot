@@ -2,6 +2,7 @@ import { request } from "./client";
 import type { ChatQueryParams, Source } from "../types/api";
 
 export type ChatEvent =
+  | { type: "started"; turnId?: string; messageId?: string }
   | { type: "sources"; data: Source[] }
   | { type: "token"; data: string }
   | { type: "done" }
@@ -27,12 +28,19 @@ export async function* streamChat(
       modifier_skill_ids: params.modifier_skill_ids,
       selected_document_ids: params.selected_document_ids ?? [],
       is_regenerate: params.is_regenerate ?? false,
+      regenerate_turn_id: params.regenerate_turn_id,
     }),
     signal,
   });
 
   if (!response.body) {
     throw new Error("ReadableStream not supported on response body");
+  }
+
+  const turnId = response.headers.get("X-Chat-Turn-Id");
+  const messageId = response.headers.get("X-Chat-Message-Id");
+  if (turnId || messageId) {
+    yield { type: "started", turnId: turnId ?? undefined, messageId: messageId ?? undefined };
   }
 
   const reader = response.body.getReader();

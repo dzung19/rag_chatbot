@@ -312,6 +312,9 @@ class InMemoryStateStore:
     def save_document_chunks(self, document_id: str, filename: str, chunks: list[dict], **kwargs):
         self.chunks[document_id] = chunks
 
+    def get_document_chunks(self, document_id: str) -> list[dict]:
+        return self.chunks.get(document_id, [])
+
     def update_progress(self, document_id: str, chunks_processed: int, total_chunks: int | None = None):
         if document_id in self.docs:
             self.docs[document_id]["chunks_processed"] = chunks_processed
@@ -495,9 +498,6 @@ class Phase1RabbitMQTests(unittest.IsolatedAsyncioTestCase):
             async def _fake_dlq(job, error, **kwargs):
                 dlqs.append((job, error))
 
-            async def _noop_sqlite(**kwargs):
-                return None
-
             raw_msg = MagicMock()
             raw_msg.ack = AsyncMock()
 
@@ -519,7 +519,6 @@ class Phase1RabbitMQTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(worker_mod, "publish_status_event", side_effect=_fake_event),
                 patch.object(worker_mod, "publish_retry_job", side_effect=_fake_retry),
                 patch.object(worker_mod, "publish_dlq_job", side_effect=_fake_dlq),
-                patch.object(worker_mod, "save_document_full_and_chunks", side_effect=_noop_sqlite),
                 patch.object(worker_mod, "delete_document_from_sqlite", return_value=None),
                 patch.object(worker_mod, "parse_document", return_value=["Dieu 1. Quy dinh chung."]),
                 patch.object(

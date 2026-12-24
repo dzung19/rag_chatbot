@@ -17,9 +17,9 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Annotated
+from typing import Any, Annotated, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
 from fastapi.middleware.cors import CORSMiddleware
@@ -47,6 +47,7 @@ from shared.messaging import (
 from shared.models import (
     ChatRequest,
     ChatResponse,
+    DeliveryToExportData,
     DocumentListResponse,
     DocumentUploadResponse,
     IngestionStatusEnum,
@@ -168,6 +169,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-Chat-Turn-Id", "X-Chat-Message-Id"],
 )
 
 
@@ -183,6 +185,96 @@ async def _get_client() -> httpx.AsyncClient:
     if _http_client is None or _http_client.is_closed:
         _http_client = httpx.AsyncClient(timeout=httpx.Timeout(900.0, connect=30.0))
     return _http_client
+
+
+async def _prepare_chat_turn(
+    request: ChatRequest,
+    current_user: CurrentUser,
+    client: httpx.AsyncClient,
+) -> tuple[ChatRequest, str | None, str | None]:
+    if not request.conversation_id:
+        if request.regenerate_turn_id:
+            raise HTTPException(status_code=400, detail="Regenerate requires a conversation.")
+        return request, None, None
+
+    settings = get_settings()
+    headers = {"x-internal-service-key": settings.internal_service_key or ""}
+
+    if request.regenerate_turn_id:
+        try:
+            response = await client.post(
+                f"{settings.conversation_service_url}/internal/turns/"
+                f"{request.regenerate_turn_id}/regenerate",
+                json={
+                    "request_id": str(uuid.uuid4()),
+                    "owner_id": current_user.user_id,
+                },
+                headers=headers,
+                timeout=10.0,
+            )
+            response.raise_for_status()
+            regenerated = response.json()
+        except httpx.HTTPStatusError as error:
+            try:
+                detail = error.response.json().get("detail", "Unable to regenerate this response.")
+            except ValueError:
+                detail = "Unable to regenerate this response."
+            raise HTTPException(
+                status_code=error.response.status_code,
+                detail=detail,
+            ) from error
+        except httpx.HTTPError as error:
+            logger.error("Failed to prepare chat regeneration: %s", str(error))
+            raise HTTPException(status_code=503, detail="Conversation service unavailable.") from error
+
+        generation_context = regenerated.get("generation_context")
+        if not isinstance(generation_context, dict):
+            raise HTTPException(status_code=409, detail="Saved regeneration context is invalid.")
+        try:
+            rag_request = ChatRequest.model_validate({
+                **request.model_dump(),
+                **generation_context,
+                "query": regenerated["query"],
+                "is_regenerate": False,
+                "regenerate_turn_id": None,
+            })
+        except (KeyError, ValueError) as error:
+            raise HTTPException(status_code=409, detail="Saved regeneration context is invalid.") from error
+        if detect_prompt_injection(rag_request.query):
+            raise HTTPException(status_code=400, detail="Query rejected due to security policy.")
+        return rag_request, regenerated["turn_id"], regenerated["assistant_message_id"]
+
+    if request.is_regenerate:
+        raise HTTPException(status_code=400, detail="Regenerate target is required.")
+
+    generation_context = {
+        "skill_id": request.skill_id,
+        "modifier_skill_ids": request.modifier_skill_ids,
+        "selected_document_ids": request.selected_document_ids,
+        "top_k": request.top_k,
+        "temperature": request.temperature,
+    }
+    try:
+        response = await client.post(
+            f"{settings.conversation_service_url}/internal/turns/start",
+            json={
+                "conversation_id": request.conversation_id,
+                "request_id": str(uuid.uuid4()),
+                "owner_id": current_user.user_id,
+                "content": request.query,
+                "selected_document_ids": request.selected_document_ids,
+                "generation_context": generation_context,
+            },
+            headers=headers,
+            timeout=10.0,
+        )
+        if response.is_success:
+            data = response.json()
+            return request, data.get("turn_id"), data.get("assistant_message_id")
+    except Exception as error:
+        logger.warning("Failed to start turn in conversation service: %s", str(error))
+
+    return request, None, None
 
 
 # ---------------------------------------------------------------------------
@@ -309,41 +401,9 @@ async def chat_stream(
 
     settings = get_settings()
     client = await _get_client()
-
-    turn_id = None
-    assistant_msg_id = None
-
-    if request.conversation_id:
-        if request.is_regenerate:
-            try:
-                await client.delete(
-                    f"{settings.conversation_service_url}/internal/conversations/{request.conversation_id}/last-turn",
-                    params={"owner_id": current_user.user_id},
-                    headers={"x-internal-service-key": settings.internal_service_key or ""},
-                    timeout=5.0,
-                )
-            except Exception as e:
-                logger.warning("Failed to delete last turn for regeneration: %s", str(e))
-
-        try:
-            start_resp = await client.post(
-                f"{settings.conversation_service_url}/internal/turns/start",
-                json={
-                    "conversation_id": request.conversation_id,
-                    "request_id": str(uuid.uuid4()),
-                    "owner_id": current_user.user_id,
-                    "content": request.query,
-                    "selected_document_ids": request.selected_document_ids,
-                },
-                headers={"x-internal-service-key": settings.internal_service_key or ""},
-                timeout=10.0,
-            )
-            if start_resp.is_success:
-                start_data = start_resp.json()
-                turn_id = start_data.get("turn_id")
-                assistant_msg_id = start_data.get("assistant_message_id")
-        except Exception as e:
-            logger.warning("Failed to start turn in conversation service: %s", str(e))
+    rag_request, turn_id, assistant_msg_id = await _prepare_chat_turn(
+        request, current_user, client,
+    )
 
     # Forward to RAG engine streaming endpoint
     async def proxy_stream():
@@ -445,12 +505,14 @@ async def chat_stream(
                     logger.warning(
                         "Unable to complete chat history: %s", str(error)
                     )
+                    await fail_turn("".join(assistant_parts))
+                    raise
 
         try:
             async with client.stream(
                 "POST",
                 f"{settings.rag_engine_service_url}/rag/query",
-                json=request.model_dump(),
+                json=rag_request.model_dump(),
             ) as response:
                 response.raise_for_status()
                 async for chunk in response.aiter_bytes():
@@ -475,6 +537,8 @@ async def chat_stream(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            **({"X-Chat-Turn-Id": turn_id} if turn_id else {}),
+            **({"X-Chat-Message-Id": assistant_msg_id} if assistant_msg_id else {}),
         },
     )
 
@@ -493,49 +557,25 @@ async def chat_sync(
 
     settings = get_settings()
     client = await _get_client()
-
-    turn_id = None
-    assistant_msg_id = None
-
-    if request.conversation_id:
-        if request.is_regenerate:
-            try:
-                await client.delete(
-                    f"{settings.conversation_service_url}/internal/conversations/{request.conversation_id}/last-turn",
-                    params={"owner_id": current_user.user_id},
-                    headers={"x-internal-service-key": settings.internal_service_key or ""},
-                    timeout=5.0,
-                )
-            except Exception as e:
-                logger.warning("Failed to delete last turn for regeneration: %s", str(e))
-
-        try:
-            start_resp = await client.post(
-                f"{settings.conversation_service_url}/internal/turns/start",
-                json={
-                    "conversation_id": request.conversation_id,
-                    "request_id": str(uuid.uuid4()),
-                    "owner_id": current_user.user_id,
-                    "content": request.query,
-                    "selected_document_ids": request.selected_document_ids,
-                },
-                headers={"x-internal-service-key": settings.internal_service_key or ""},
-                timeout=10.0,
-            )
-            if start_resp.is_success:
-                start_data = start_resp.json()
-                turn_id = start_data.get("turn_id")
-                assistant_msg_id = start_data.get("assistant_message_id")
-        except Exception as e:
-            logger.warning("Failed to start turn in conversation service: %s", str(e))
+    rag_request, turn_id, assistant_msg_id = await _prepare_chat_turn(
+        request, current_user, client,
+    )
 
     try:
         response = await client.post(
             f"{settings.rag_engine_service_url}/rag/query/sync",
-            json=request.model_dump(),
+            json=rag_request.model_dump(),
         )
         response.raise_for_status()
         data = response.json()
+        answer = data.get("answer", "")
+        if request.regenerate_turn_id and (
+            not isinstance(answer, str) or not answer.strip()
+        ):
+            raise HTTPException(
+                status_code=502,
+                detail="RAG engine returned an empty regenerated response.",
+            )
 
         if turn_id and assistant_msg_id:
             try:
@@ -555,11 +595,22 @@ async def chat_sync(
                         "x-internal-service-key": settings.internal_service_key or ""
                     },
                     timeout=10.0,
-                )
+                ).raise_for_status()
             except Exception as err:
                 logger.warning(
                     "Failed to complete turn in conversation service: %s", str(err)
                 )
+                await client.post(
+                    f"{settings.conversation_service_url}/internal/turns/{turn_id}/fail",
+                    json={
+                        "owner_id": current_user.user_id,
+                        "assistant_message_id": assistant_msg_id,
+                        "partial_content": "",
+                    },
+                    headers={"x-internal-service-key": settings.internal_service_key or ""},
+                    timeout=10.0,
+                )
+                raise HTTPException(status_code=503, detail="Unable to save regenerated response.") from err
 
         return data
     except httpx.ConnectError:
@@ -581,13 +632,30 @@ async def chat_sync(
                 pass
         raise HTTPException(status_code=503, detail="RAG engine service unavailable.")
     except Exception as e:
+        if turn_id and assistant_msg_id:
+            try:
+                await client.post(
+                    f"{get_settings().conversation_service_url}/internal/turns/{turn_id}/fail",
+                    json={
+                        "owner_id": current_user.user_id,
+                        "assistant_message_id": assistant_msg_id,
+                        "partial_content": "",
+                    },
+                    headers={"x-internal-service-key": get_settings().internal_service_key or ""},
+                    timeout=10.0,
+                )
+            except Exception as failure_error:
+                logger.warning("Unable to mark chat turn as failed: %s", str(failure_error))
         logger.error("Chat sync error: %s", str(e))
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=500, detail="An error occurred.")
 
 
 class ExportExcelRequest(BaseModel):
     content: str
     title: str = "Báo cáo đối chiếu"
+    document_ids: list[str] = Field(default_factory=list, max_length=2)
 
 
 @app.post(
@@ -602,11 +670,31 @@ async def export_compare_excel(
         raise HTTPException(status_code=400, detail="Nội dung đối chiếu không được để trống.")
 
     try:
-        from shared.excel_exporter import generate_compare_excel_bytes
+        from shared.excel_exporter import (
+            _restore_delivery_to_rows, generate_compare_excel_bytes, parse_compare_tables,
+        )
         import io
         from urllib.parse import quote
 
-        excel_bytes = generate_compare_excel_bytes(request.content, title=request.title)
+        delivery_to = None
+        if len(request.document_ids) == 2 and len(set(request.document_ids)) == 2:
+            try:
+                client = await _get_client()
+                response = await client.post(
+                    f"{get_settings().rag_engine_service_url}/rag/compare/delivery-to",
+                    json={"document_ids": request.document_ids},
+                    timeout=30.0,
+                )
+                response.raise_for_status()
+                delivery_to = DeliveryToExportData.model_validate(response.json())
+            except (httpx.HTTPError, ValueError) as exc:
+                logger.warning("Cannot restore Delivery To for Excel: %s", exc)
+
+        t1_rows, _, t2_rows, _ = parse_compare_tables(request.content)
+        needs_review, _ = _restore_delivery_to_rows(t1_rows, t2_rows, delivery_to)
+        excel_bytes = generate_compare_excel_bytes(
+            request.content, title=request.title, delivery_to=delivery_to,
+        )
 
         safe_title = re.sub(r"[^\w\-_]", "_", request.title.strip()) or "Ket_qua_doi_chieu"
         filename = f"{safe_title}.xlsx"
@@ -617,7 +705,8 @@ async def export_compare_excel(
             media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             headers={
                 "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_filename}",
-                "Access-Control-Expose-Headers": "Content-Disposition",
+                "X-Delivery-To-Review": "1" if needs_review else "0",
+                "Access-Control-Expose-Headers": "Content-Disposition, X-Delivery-To-Review",
             },
         )
     except Exception as e:
@@ -715,6 +804,42 @@ async def rename_conversation(
     except Exception as e:
         logger.error("Rename conversation error: %s", str(e))
         raise HTTPException(status_code=500, detail="An error occurred.")
+
+
+class MessageFeedbackRequest(BaseModel):
+    feedback: Literal["up", "down"] | None
+
+
+@app.patch("/api/v1/conversations/{conversation_id}/messages/{message_id}/feedback")
+async def update_message_feedback(
+    conversation_id: str,
+    message_id: str,
+    body: MessageFeedbackRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+):
+    settings = get_settings()
+    client = await _get_client()
+    try:
+        response = await client.patch(
+            f"{settings.conversation_service_url}/conversations/{conversation_id}"
+            f"/messages/{message_id}/feedback",
+            json=body.model_dump(),
+            headers={
+                "x-user-id": current_user.user_id,
+                "x-internal-service-key": settings.internal_service_key or "",
+            },
+            timeout=15.0,
+        )
+        response.raise_for_status()
+        return response.json()
+    except httpx.HTTPStatusError as error:
+        raise HTTPException(
+            status_code=error.response.status_code,
+            detail="Unable to save message feedback.",
+        ) from error
+    except httpx.RequestError as error:
+        logger.warning("Unable to reach conversation service for feedback: %s", error)
+        raise HTTPException(status_code=503, detail="Conversation service unavailable.") from error
 
 
 @app.delete("/api/v1/conversations/{conversation_id}")
@@ -825,6 +950,11 @@ async def admin_deleted_conversations(
         current_user,
         params=params,
     )
+
+
+@app.get("/api/v1/admin/feedback/stats")
+async def admin_feedback_stats(current_user: CurrentUser = Depends(require_admin)):
+    return await _proxy_admin_request("GET", "/feedback/stats", current_user)
 
 # ---------------------------------------------------------------------------
 # Admin Endpoints
@@ -1032,6 +1162,8 @@ async def document_events_stream(request: Request):
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            **({"X-Chat-Turn-Id": turn_id} if turn_id else {}),
+            **({"X-Chat-Message-Id": assistant_msg_id} if assistant_msg_id else {}),
         },
     )
 

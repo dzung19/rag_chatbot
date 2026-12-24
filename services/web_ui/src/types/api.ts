@@ -73,6 +73,7 @@ export interface ChatQueryParams {
   modifier_skill_ids?: string[];
   selected_document_ids?: string[];
   is_regenerate?: boolean;
+  regenerate_turn_id?: string;
 }
 
 export interface ApiConversationSummary {
@@ -91,6 +92,7 @@ export interface ApiStoredMessage {
   role: "user" | "assistant";
   content: string;
   status: string;
+  feedback: "up" | "down" | null;
   sources_json: string | null;
   created_at: string;
   updated_at: string;

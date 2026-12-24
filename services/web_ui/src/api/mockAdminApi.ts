@@ -2,6 +2,7 @@ import { request } from "./client";
 import type {
   AuditLogEntry,
   DeletedConversation,
+  FeedbackStats,
 } from "../features/admin/types";
 
 interface RestoreResponse {
@@ -29,6 +30,11 @@ async function readResponse<T>(
   }
 
   return response.json() as Promise<T>;
+}
+
+export async function fetchFeedbackStats(): Promise<FeedbackStats> {
+  const response = await request("/admin/feedback/stats", { method: "GET" });
+  return readResponse<FeedbackStats>(response);
 }
 
 export async function fetchDeletedConversations(): Promise<

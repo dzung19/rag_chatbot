@@ -11,6 +11,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -135,6 +136,19 @@ class ChatTurn(Base):
         nullable=False,
     )
 
+    generation_context: Mapped[dict | None] = mapped_column(
+        JSON,
+        nullable=True,
+    )
+
+    replaces_turn_id: Mapped[str | None] = mapped_column(
+        ForeignKey(
+            "chat_turns.id",
+            ondelete="SET NULL",
+        ),
+        nullable=True,
+    )
+
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -237,6 +251,11 @@ class Message(Base):
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
+    )
+
+    feedback: Mapped[str | None] = mapped_column(
+        String(4),
+        nullable=True,
     )
 
     sources_json: Mapped[

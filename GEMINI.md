@@ -65,6 +65,18 @@ See `.env.example` for all configurable options. Key variables:
 - `CHUNK_SIZE` / `CHUNK_OVERLAP` — Text splitting parameters
 - `LOG_LEVEL` — Logging verbosity (DEBUG, INFO, WARNING, ERROR)
 
+### Document persistence
+New document text and chunks are persisted only to PostgreSQL. The SQLite
+database remains available as a read/delete fallback for legacy data and must
+not receive new ingestion writes.
+
+### Shipping PDF extraction
+Shipping forms with outlined labels and native PDF text use RapidOCR to recover
+the labels while preserving the original text values. After updating the PDF
+parser, rebuild the ingestion and RAG engine services and re-ingest affected
+documents; previously stored full text is not updated automatically. Ensure the
+configured vector database is reachable before re-ingestion.
+
 ## Project Structure
 ```
 rag_chatbot/

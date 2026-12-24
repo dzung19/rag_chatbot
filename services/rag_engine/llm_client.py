@@ -345,7 +345,16 @@ class OllamaLLMClient:
                 f"{self.ollama_host}/api/tags",
                 timeout=10.0,
             )
-            return response.status_code == 200
+            response.raise_for_status()
+            model_names = {
+                model.get("name")
+                for model in response.json().get("models", [])
+                if isinstance(model, dict) and model.get("name")
+            }
+            expected_names = {self.model}
+            if ":" not in self.model:
+                expected_names.add(f"{self.model}:latest")
+            return not model_names.isdisjoint(expected_names)
         except Exception:
             return False
 

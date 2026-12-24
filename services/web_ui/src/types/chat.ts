@@ -6,11 +6,16 @@ export type MessageStatus = "streaming" | "done" | "error" | "stopped";
 
 export interface ChatMessage {
   id: string;
+  serverMessageId?: string;
+  turnId?: string;
   role: MessageRole;
   content: string;
   sources: Source[];
   status: MessageStatus;
   feedback?: "up" | "down";
+  feedbackPending?: boolean;
+  feedbackPendingAction?: "up" | "down";
+  feedbackSaving?: boolean;
   createdAt: number;
 }
 

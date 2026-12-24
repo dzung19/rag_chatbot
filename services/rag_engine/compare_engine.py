@@ -20,6 +20,7 @@ import unicodedata
 
 try:
     from shared.shipping_schema import (
+        ExtractedField,
         ShippingDocumentData,
         extract_shipping_data_block,
         strip_shipping_data_block,
@@ -27,6 +28,7 @@ try:
 except ImportError:
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
     from shared.shipping_schema import (
+        ExtractedField,
         ShippingDocumentData,
         extract_shipping_data_block,
         strip_shipping_data_block,
@@ -1291,6 +1293,13 @@ def extract_shipper_comparison(
     }
 
 
+DELIVERY_TO_EQUIVALENT_BL_FIELDS = (
+    "NOTIFY PARTY(2)/DELIVERY TO",
+    "NOTIFY PARTY (2) / DELIVERY TO",
+    "NOTIFY PARTY 2 / DELIVERY TO",
+)
+
+
 def extract_delivery_to_comparison(
     checklist_text: str,
     bl_text: str,
@@ -1308,6 +1317,17 @@ def extract_delivery_to_comparison(
         value = unicodedata.normalize("NFKC", value or "")
         value = re.sub(r"(?:\(\s*\d+\s*\)\s*)?\bSAP\s*CODE\b\s*:?\s*[A-Z0-9_\-]*", " ", value, flags=re.I)
         return " ".join(value.replace("|", " ").split()).strip(" .;")
+
+    def is_partial_prefix(shorter: str, longer: str) -> bool:
+        short_norm = normalize(shorter)
+        if len(short_norm) < 20 or not normalize(longer).startswith(short_norm):
+            return False
+        token_length = 0
+        for token in re.findall(r"[A-Z0-9]+", unicodedata.normalize("NFKC", longer).upper()):
+            token_length += len(token)
+            if token_length >= len(short_norm):
+                return token_length == len(short_norm)
+        return False
 
     def has_value(value: str) -> bool:
         compact = normalize(value)
@@ -1463,6 +1483,36 @@ def extract_delivery_to_comparison(
                 found.append(val)
         return consolidate_candidates(found)
 
+    def clipped_layout_prefix(text: str, field: ExtractedField) -> str:
+        if len(field.raw_lines) < 3 or field.source_label.lower() != "delivery to":
+            return ""
+        in_layout = False
+        lines: list[str] = []
+        for line in text.splitlines():
+            if line.startswith("### ["):
+                in_layout = "LAYOUT PRESERVED" in line
+                lines.append("")
+                continue
+            if in_layout:
+                lines.append("" if line.startswith("=== ") else line)
+        for index, line in enumerate(lines):
+            if not re.fullmatch(r"\s*DELIVERY\s+TO\s*:?\s*", line, re.I):
+                continue
+            matched = 0
+            for extracted, layout_line in zip(field.raw_lines, lines[index + 1:]):
+                parts = [normalize(part) for part in layout_line.split("|")]
+                extracted_norm = normalize(extracted)
+                if extracted_norm and extracted_norm in parts:
+                    matched += 1
+                    continue
+                if matched >= 2 and extracted_norm and any(
+                    len(part) > len(extracted_norm) and part.endswith(extracted_norm)
+                    for part in parts
+                ):
+                    return "\n".join(field.raw_lines[:matched])
+                break
+        return ""
+
     # Checklist must always use DELIVERY TO, never the standalone TO field.
     # Prioritize the dedicated 'DELIVERY TO | SAP CODE: ...' party block when present.
     cl_sap_values = extract_checklist_sap_delivery_to(checklist_text)
@@ -1477,13 +1527,16 @@ def extract_delivery_to_comparison(
     # Exact field first. Alternatives must be explicitly configured.
     bl_values: list[str] = []
     bl_source = ""
+    bl_layout_prefix = ""
     bl_2d_raw = bl_data.get_value("delivery_to") if bl_data else ""
     if bl_2d_raw:
         bl_2d_raw = re.split(r"(?:^|\s|\|)(?:\*|\bTOTAL\s*:|\bPART\s+OF\b|\bSHIPPER'?S\s+LOAD\b)", bl_2d_raw, maxsplit=1, flags=re.I)[0]
     bl_2d_deliv = clean_value(bl_2d_raw) if bl_2d_raw else ""
     if bl_2d_deliv and has_value(bl_2d_deliv):
         bl_values = [bl_2d_deliv]
-        bl_source = bl_data.fields["delivery_to"].source_label or "DELIVERY TO"
+        bl_field = bl_data.fields["delivery_to"]
+        bl_source = bl_field.source_label or "DELIVERY TO"
+        bl_layout_prefix = clipped_layout_prefix(bl_text, bl_field)
     else:
         for label in dict.fromkeys(("DELIVERY TO", *equivalent_bl_fields)):
             candidates = extract_values(bl_text, label)
@@ -1514,11 +1567,24 @@ def extract_delivery_to_comparison(
     elif not cl_deliv or not bl_deliv:
         status = "KHÔNG HIỂU"
         detail = "Chưa trích được đủ hai giá trị để đối chiếu."
+    elif bl_layout_prefix:
+        status = "KHÔNG HIỂU"
+        detail = (
+            "Ranh giới DELIVERY TO trên BL chưa rõ: nội dung trích xuất có dòng "
+            "không khớp đầy đủ bố cục gốc. Cần kiểm tra trực tiếp chứng từ."
+        )
     elif normalize(cl_deliv) == normalize(bl_deliv):
         status = "ĐÚNG"
         detail = (
             f"DELIVERY TO trên Checklist khớp trường "
             f"{bl_source} trên BL sau chuẩn hóa định dạng."
+        )
+    elif is_partial_prefix(bl_deliv, cl_deliv) or is_partial_prefix(cl_deliv, bl_deliv):
+        status = "KHÔNG HIỂU"
+        shorter_source = "BL" if len(normalize(bl_deliv)) < len(normalize(cl_deliv)) else "Checklist"
+        detail = (
+            f"DELIVERY TO trên {shorter_source} thiếu phần thông tin cuối so với tài liệu còn lại; "
+            "chưa đủ dữ liệu xác nhận toàn bộ thông tin khớp."
         )
     else:
         status = "SAI"
@@ -1533,6 +1599,8 @@ def extract_delivery_to_comparison(
         "bl_source": bl_source or "Chưa xác định",
         "cl_candidates": cl_values,
         "bl_candidates": bl_values,
+        "bl_layout_ambiguous": bool(bl_layout_prefix),
+        "bl_layout_prefix": bl_layout_prefix,
         "status": status,
         "is_ok": status == "ĐÚNG",
         "verdict": (
@@ -2693,16 +2761,10 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
         )
         # Add only business-approved equivalent BL field labels here.
     
-    delivery_to_equivalent_fields: tuple[str, ...] = (
-        "NOTIFY PARTY(2)/DELIVERY TO",
-        "NOTIFY PARTY (2) / DELIVERY TO",
-        "NOTIFY PARTY 2 / DELIVERY TO",
-    )
-
     deliv_res = extract_delivery_to_comparison(
         checklist_text,
         bl_text,
-        equivalent_bl_fields=delivery_to_equivalent_fields,
+        equivalent_bl_fields=DELIVERY_TO_EQUIVALENT_BL_FIELDS,
         cl_data=cl_data,
         bl_data=bl_data,
     )
@@ -2829,6 +2891,25 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
         bl_tot_c = sum(c["cbm_num"] for c in bl_conts)
 
         bl_by_no = {c["container_no"]: c for c in bl_conts}
+        cl_by_no = {c["container_no"]: c for c in cl_conts}
+        common_nos = [c["container_no"] for c in cl_conts if c["container_no"] in bl_by_no]
+        missing_nos = [c["container_no"] for c in cl_conts if c["container_no"] not in bl_by_no]
+        extra_nos = [c["container_no"] for c in bl_conts if c["container_no"] not in cl_by_no]
+        comparable = [(cl_by_no[no], bl_by_no[no]) for no in common_nos]
+
+        def comparison_verdict(
+            mismatched: bool,
+            *,
+            unknown: bool = False,
+            incomplete: bool = False,
+        ) -> str:
+            if mismatched:
+                return "**SAI** (Bảng 2)"
+            if incomplete:
+                return "**KHÔNG TÌM THẤY** (Bảng 2)"
+            if unknown:
+                return "**KHÔNG HIỂU** (Bảng 2)"
+            return "**ĐÚNG** (Bảng 1)"
         # Check package/carton equivalence (e.g. Checklist '242 PKGS (3,074 CARTONS)' vs BL '242 PACKAGES = 3,074 CARTONS')
         cl_cartons_equiv = cl_data.grand_total.cartons if cl_data else 0
         if not cl_cartons_equiv:
@@ -2854,27 +2935,45 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
                 or (bl_pkgs_equiv > 0 and bl_pkgs_equiv == cl_tot_pkgs and (cl_cartons_equiv == 0 or cl_cartons_equiv == bl_tot_pkgs))
             )
         )
-        all_pkgs_ok = (
-            len(cl_conts) == len(bl_conts)
-            and all(bl_by_no.get(c["container_no"], {}).get("pkgs_num") == c["pkgs_num"] for c in cl_conts)
-            and cl_tot_pkgs == bl_tot_pkgs
-        ) or pkgs_unit_equiv_ok
-        all_no_ok = len(cl_conts) == len(bl_conts) and all(c["container_no"] in bl_by_no for c in cl_conts)
-        all_seal_ok = (
-            len(cl_conts) == len(bl_conts)
-            and all(bl_by_no.get(c["container_no"], {}).get("seal_no") == c["seal_no"] for c in cl_conts)
+        pkgs_mismatch = (
+            any(bl["pkgs_num"] != cl["pkgs_num"] for cl, bl in comparable)
+            and not pkgs_unit_equiv_ok
         )
-        all_type_ok = (
-            len(cl_conts) == len(bl_conts)
-            and all(bl_by_no.get(c["container_no"], {}).get("type") == c["type"] for c in cl_conts)
+        seal_unknown = any(
+            cl["seal_no"] == "N/A" or bl["seal_no"] == "N/A"
+            for cl, bl in comparable
         )
-        all_w_ok = (
-            len(cl_conts) == len(bl_conts)
-            and all(abs(bl_by_no.get(c["container_no"], {}).get("weight_num", -1.0) - c["weight_num"]) < 0.01 for c in cl_conts)
+        seal_mismatch = any(
+            cl["seal_no"] != bl["seal_no"]
+            for cl, bl in comparable
+            if cl["seal_no"] != "N/A" and bl["seal_no"] != "N/A"
         )
-        all_c_ok = (
-            len(cl_conts) == len(bl_conts)
-            and all(abs(bl_by_no.get(c["container_no"], {}).get("cbm_num", -1.0) - c["cbm_num"]) < 0.001 for c in cl_conts)
+        type_unknown = any(
+            cl["type"] == "N/A" or bl["type"] == "N/A"
+            for cl, bl in comparable
+        )
+        type_mismatch = any(
+            cl["type"] != bl["type"]
+            for cl, bl in comparable
+            if cl["type"] != "N/A" and bl["type"] != "N/A"
+        )
+        weight_mismatch = any(
+            abs(bl["weight_num"] - cl["weight_num"]) >= 0.01
+            for cl, bl in comparable
+            if cl["weight_num"] > 0 and bl["weight_num"] > 0
+        )
+        weight_unknown = any(
+            cl["weight_num"] <= 0 or bl["weight_num"] <= 0
+            for cl, bl in comparable
+        )
+        cbm_mismatch = any(
+            abs(bl["cbm_num"] - cl["cbm_num"]) >= 0.001
+            for cl, bl in comparable
+            if cl["cbm_num"] > 0 and bl["cbm_num"] > 0
+        )
+        cbm_unknown = any(
+            cl["cbm_num"] <= 0 or bl["cbm_num"] <= 0
+            for cl, bl in comparable
         )
         cl_cont_nos = ", ".join(c["container_no"] for c in cl_conts)
         bl_cont_nos = ", ".join(c["container_no"] for c in bl_conts)
@@ -2900,56 +2999,82 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
         cl_c_list = ", ".join(c["cbm_raw"] for c in cl_conts)
         bl_c_list = ", ".join(c["cbm_raw"] for c in bl_conts)
 
+        missing_note = f" | Thiếu trên BL: `{', '.join(missing_nos)}`" if missing_nos else ""
+        extra_note = f" | Thừa trên BL: `{', '.join(extra_nos)}`" if extra_nos else ""
+        incomplete_note = (
+            f" Phần thiếu: `{', '.join(missing_nos)}`."
+            if missing_nos
+            else ""
+        )
+        no_verdict = comparison_verdict(
+            bool(extra_nos),
+            incomplete=bool(missing_nos),
+        )
         lines.append(
             f"- Hạng mục 6 (`CONTAINER NO.`): BL Check List = `{cl_cont_nos}` | BL = `{bl_cont_nos}` => "
-            f"Kết quả: **{'ĐÚNG' if all_no_ok else 'SAI'}** ({'Bảng 1' if all_no_ok else 'Bảng 2'})."
+            f"Kết quả: {no_verdict}.{missing_note}{extra_note}"
         )
-        seals_known = all(c["seal_no"] != "N/A" for c in cl_conts + bl_conts)
-        seal_verdict = (
-            "**KHÔNG HIỂU** (Bảng 2)" if not seals_known
-            else "**ĐÚNG** (Bảng 1)" if all_seal_ok else "**SAI** (Bảng 2)"
+        seal_verdict = comparison_verdict(
+            seal_mismatch,
+            unknown=seal_unknown,
+            incomplete=bool(missing_nos or extra_nos),
         )
         lines.append(
             f"- Hạng mục 7 (`SEAL NO.`): BL Check List = `{cl_seals}` | BL = `{bl_seals}` => "
-            f"Kết quả: {seal_verdict}."
+            f"Kết quả: {seal_verdict}.{incomplete_note}"
         )
-        types_known = all(c["type"] != "N/A" for c in cl_conts + bl_conts)
-        v_8 = (
-            "**KHÔNG HIỂU** (Bảng 2)" if not types_known
-            else "**ĐÚNG** (Bảng 1)" if all_type_ok else "**SAI** (Bảng 2)"
+        v_8 = comparison_verdict(
+            type_mismatch,
+            unknown=type_unknown,
+            incomplete=bool(missing_nos or extra_nos),
         )
         lines.append(
             f"- Hạng mục 8 (`CONTAINER TYPE` - 1 dòng): BL Check List = `{cl_disp_8}` | "
-            f"BL = `{bl_disp_8}` => Kết quả: {v_8}."
+            f"BL = `{bl_disp_8}` => Kết quả: {v_8}.{incomplete_note}"
         )
         if cl_tot_pkgs > 0 and cl_tot_w > 0 and bl_tot_pkgs > 0 and bl_tot_w > 0:
-            v_9 = "**ĐÚNG** (Bảng 1)" if all_pkgs_ok else "**SAI** (Bảng 2)"
+            v_9 = comparison_verdict(
+                pkgs_mismatch,
+                incomplete=bool(missing_nos or extra_nos),
+            )
             cl_pkgs_disp = f"{cl_pkgs_list} (Tổng: {cl_tot_pkgs} PKGS" + (f" = {cl_cartons_equiv} CARTONS)" if cl_cartons_equiv else ")")
             bl_pkgs_disp = f"{bl_pkgs_list} (Tổng: {bl_tot_pkgs} CARTONS" + (f" = {bl_pkgs_equiv} PACKAGES)" if bl_pkgs_equiv else ")")
             lines.append(
                 f"- Hạng mục 9 (`P'KGS` - trình bày gộp trên 1 dòng duy nhất): "
                 f"Cột `Dữ liệu BL Check List` ghi `{cl_pkgs_disp}` | "
-                f"Cột `Dữ liệu BL` ghi `{bl_pkgs_disp}` => Kết quả bắt buộc: {v_9}."
+                f"Cột `Dữ liệu BL` ghi `{bl_pkgs_disp}` => Kết quả bắt buộc: {v_9}.{incomplete_note}"
             )
-            v_10 = "**ĐÚNG** (Bảng 1)" if all_w_ok else "**SAI** (Bảng 2)"
+            v_10 = comparison_verdict(
+                weight_mismatch,
+                unknown=weight_unknown,
+                incomplete=bool(missing_nos or extra_nos),
+            )
             lines.append(
                 f"- Hạng mục 10 (`WEIGHT` - trình bày gộp trên 1 dòng duy nhất): "
                 f"Cột `Dữ liệu BL Check List` ghi `{cl_w_list}` | "
-                f"Cột `Dữ liệu BL` ghi `{bl_w_list}` => Kết quả bắt buộc: {v_10}."
+                f"Cột `Dữ liệu BL` ghi `{bl_w_list}` => Kết quả bắt buộc: {v_10}.{incomplete_note}"
             )
-            v_11 = "**ĐÚNG** (Bảng 1)" if all_c_ok else "**SAI** (Bảng 2)"
+            v_11 = comparison_verdict(
+                cbm_mismatch,
+                unknown=cbm_unknown,
+                incomplete=bool(missing_nos or extra_nos),
+            )
             lines.append(
                 f"- Hạng mục 11 (`MEASUREMENT/M3` - trình bày gộp trên 1 dòng duy nhất): "
                 f"Cột `Dữ liệu BL Check List` ghi `{cl_c_list}` | "
-                f"Cột `Dữ liệu BL` ghi `{bl_c_list}` => Kết quả bắt buộc: {v_11}."
+                f"Cột `Dữ liệu BL` ghi `{bl_c_list}` => Kết quả bắt buộc: {v_11}.{incomplete_note}"
             )
-            v_12 = "**ĐÚNG** (Bảng 1)" if (all_pkgs_ok and all_w_ok and all_c_ok) else "**SAI** (Bảng 2)"
+            v_12 = comparison_verdict(
+                pkgs_mismatch or weight_mismatch or cbm_mismatch,
+                unknown=weight_unknown or cbm_unknown,
+                incomplete=bool(missing_nos or extra_nos),
+            )
             cl_tot_p_disp = f"{cl_tot_pkgs} PKGS" + (f" ({cl_cartons_equiv} CARTONS)" if cl_cartons_equiv else "")
             bl_tot_p_disp = f"{bl_tot_pkgs} CARTONS" + (f" ({bl_pkgs_equiv} PACKAGES)" if bl_pkgs_equiv else "")
             lines.append(
                 f"- Hạng mục 12 (`Tổng P'KGS, WEIGHT và MEASUREMENT/M3`): "
                 f"Cột `Dữ liệu BL Check List` ghi `{cl_tot_p_disp} / {cl_tot_w:,.1f} KGS / {cl_tot_c:.3f} M3` | "
-                f"Cột `Dữ liệu BL` ghi `{bl_tot_p_disp} / {bl_tot_w:,.3f} KGS / {bl_tot_c:.3f} CBM` => Kết quả bắt buộc: {v_12}."
+                f"Cột `Dữ liệu BL` ghi `{bl_tot_p_disp} / {bl_tot_w:,.3f} KGS / {bl_tot_c:.3f} CBM` => Kết quả bắt buộc: {v_12}.{incomplete_note}"
             )
 
         desc_res = extract_goods_descriptions_comparison(checklist_text, bl_text, bl_data=bl_data)
@@ -2962,13 +3087,14 @@ def build_shipping_dates_reference_banner(checklist_text: str, bl_text: str) -> 
                 f"Theo từng container trên BL = `{bl_desc_str}` => Kết quả bắt buộc: {verdict_13}."
             )
 
-        v_19 = (
-            "**KHÔNG HIỂU** (Bảng 2)" if not types_known and all_no_ok
-            else "**ĐÚNG** (Bảng 1)" if all_no_ok and all_type_ok else "**SAI** (Bảng 2)"
+        v_19 = comparison_verdict(
+            bool(extra_nos) or type_mismatch,
+            unknown=type_unknown,
+            incomplete=bool(missing_nos),
         )
         lines.append(
             f"- Hạng mục 19 (`Tổng số container + loại container`): BL Check List = `{len(cl_conts)} ({cl_cont_nos}) / {cl_disp_8}` | "
-            f"BL = `{len(bl_conts)} ({bl_cont_nos}) / {bl_disp_8}` => Kết quả: {v_19}."
+            f"BL = `{len(bl_conts)} ({bl_cont_nos}) / {bl_disp_8}` => Kết quả: {v_19}.{incomplete_note}"
         )
 
     cl_terms = [c["movement"] for c in cl_conts if c.get("movement") and c["movement"] != "N/A"]

@@ -24,7 +24,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from shared.config import Settings, get_settings
 from shared.logging_config import RequestLoggingMiddleware, setup_logging
-from shared.models import ChatRequest, ChatResponse, IngestionStatusEnum, ServiceHealth, SourceDocument
+from shared.models import (
+    ChatRequest, ChatResponse, DeliveryToExportData, DeliveryToExportRequest,
+    IngestionStatusEnum, ServiceHealth, SourceDocument,
+)
 from shared.security import SecurityHeadersMiddleware
 from shared.sqlite_db import get_sqlite_connection
 from shared.state_store import get_state_store
@@ -463,6 +466,60 @@ async def query_sync(
         )
 
 
+@app.post("/rag/compare/delivery-to", response_model=DeliveryToExportData)
+async def delivery_to_for_export(request: DeliveryToExportRequest):
+    """Re-extract Delivery To values from the two source documents."""
+    from compare_engine import (
+        DELIVERY_TO_EQUIVALENT_BL_FIELDS, extract_delivery_to_comparison, resolve_compare_roles,
+        extract_shipping_data_block, strip_shipping_data_block,
+    )
+
+    if len(set(request.document_ids)) != 2:
+        raise HTTPException(status_code=400, detail="Cần hai chứng từ khác nhau.")
+    documents = await asyncio.to_thread(_get_retriever().get_full_documents, request.document_ids)
+    if len(documents) != 2:
+        raise HTTPException(status_code=404, detail="Không tìm thấy đủ hai chứng từ nguồn.")
+    checklist, bill, meta = resolve_compare_roles(documents[0], documents[1])
+    roles = [meta["doc1_classification"], meta["doc2_classification"]]
+    if {role["role"] for role in roles} != {"checklist", "bl"} or any(
+        role["confidence"] <= 0.5 for role in roles
+    ):
+        raise HTTPException(status_code=422, detail="Không xác định chắc chắn vai trò hai chứng từ.")
+
+    cl_text, bl_text = checklist["text"], bill["text"]
+    result = extract_delivery_to_comparison(
+        strip_shipping_data_block(cl_text),
+        strip_shipping_data_block(bl_text),
+        equivalent_bl_fields=DELIVERY_TO_EQUIVALENT_BL_FIELDS,
+        cl_data=extract_shipping_data_block(cl_text),
+        bl_data=extract_shipping_data_block(bl_text),
+    )
+
+    def reliable_value(candidates: list[str]) -> str | None:
+        if len(candidates) != 1 or re.search(r"\.{3,}|…", candidates[0]):
+            return None
+        return candidates[0]
+
+    bl_partial = result["bl_layout_ambiguous"]
+    bl_value = (
+        reliable_value([result["bl_layout_prefix"]])
+        if bl_partial else reliable_value(result["bl_candidates"])
+    )
+    detail = result["detail"]
+    if bl_partial and bl_value:
+        detail += " Dữ liệu BL hiển thị là phần khớp bố cục, có thể chưa đầy đủ."
+
+    return DeliveryToExportData(
+        checklist_value=reliable_value(result["cl_candidates"]),
+        bl_value=bl_value,
+        bl_partial=bool(bl_partial and bl_value),
+        detail=detail,
+        needs_review=result["status"] == "KHÔNG HIỂU",
+        status=result["status"],
+        bl_absent=result["status"] == "KHÔNG TÌM THẤY",
+    )
+
+
 @app.post("/rag/query")
 async def query_stream(request: ChatRequest):
     """Streaming RAG query — returns SSE stream with LaTeX arrow post-processing."""
@@ -696,6 +753,7 @@ async def query_stream(request: ChatRequest):
 @app.get("/rag/health", response_model=ServiceHealth)
 async def health_check():
     """Health check endpoint."""
+    settings = get_settings()
     ollama_ok = False
     concurrency_info = ""
     try:
@@ -705,11 +763,17 @@ async def health_check():
     except Exception:
         pass
 
+    if not ollama_ok:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Required Ollama model is unavailable: {settings.ollama_model}",
+        )
+
     return ServiceHealth(
         service="rag_engine",
-        status="healthy" if ollama_ok else "degraded",
+        status="healthy",
         version="0.1.0",
-        details=f"Ollama: {'connected' if ollama_ok else 'unavailable'}{concurrency_info}",
+        details=f"Ollama: connected | Model: {settings.ollama_model}{concurrency_info}",
     )
 
 
